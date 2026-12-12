@@ -398,6 +398,76 @@ func TestPositive(t *testing.T) {
 	})
 }
 
+func TestPhase2EquivalentAndErrorPropagationSkips(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.com/phase2\ngo 1.24.0\n",
+		"lib.go": `package phase2
+
+import "fmt"
+
+type Config struct{ Limit int }
+
+func Max(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func Truncate(s string, maxLen int) string {
+	if maxLen < 1 {
+		maxLen = 1
+	}
+	if len(s) > maxLen {
+		s = s[:maxLen]
+	}
+	return s
+}
+
+func Load(path string, read func(string) (int, error)) (cfg Config, err error) {
+	n, readErr := read(path)
+	if readErr != nil {
+		return Config{}, fmt.Errorf("read %s: %w", path, readErr)
+	}
+	if err = validate(n); err != nil {
+		return
+	}
+	return Config{Limit: n}, nil
+}
+
+func validate(n int) error {
+	if n <= 0 {
+		return fmt.Errorf("invalid limit %d", n)
+	}
+	return nil
+}
+`,
+		"lib_test.go": `package phase2
+
+import "testing"
+
+func TestValidateBoundary(t *testing.T) {
+	if validate(0) == nil || validate(1) != nil {
+		t.Fatal("validate boundary failed")
+	}
+}
+`,
+	})
+	chdir(t, dir)
+	var out, diag bytes.Buffer
+	if err := mutest.Run(context.Background(), []string{"-json", "-workers", "1", "./..."}, &out, &diag); err != nil {
+		t.Fatalf("expected only validate boundary mutant (killed), got err=%v\nstdout=%s\nstderr=%s", err, out.String(), diag.String())
+	}
+	var s output.JSONSummary
+	if err := json.Unmarshal(out.Bytes(), &s); err != nil {
+		t.Fatal(err)
+	}
+	if s.Total != 1 || s.Killed != 1 {
+		t.Fatalf("expected total=1 killed=1, got %+v", s)
+	}
+}
+
 func writeFiles(t *testing.T, dir string, files map[string]string) {
 	t.Helper()
 	for name, content := range files {

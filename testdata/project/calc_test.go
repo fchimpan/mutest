@@ -3,8 +3,8 @@ package testproject
 import "testing"
 
 func TestMax(t *testing.T) {
-	// This test catches > to >= because Max(3,3) would return 3 either way,
-	// but Max(5,3) must return 5.
+	// Max's `if a > b { return a }; return b` is an equivalent boundary on
+	// integers (equal operands return the same value) and is skipped automatically.
 	if Max(5, 3) != 5 {
 		t.Error("Max(5,3) should be 5")
 	}
@@ -29,8 +29,9 @@ func TestIsPositive(t *testing.T) {
 	}
 }
 
-// TestClamp intentionally does NOT test the boundary v == lo or v == hi,
-// so some mutations should survive.
+// TestClamp intentionally omits inverted-bound (lo > hi) boundary cases so
+// the leading `v < lo` mutation survives, while the trailing `v > hi` guard
+// immediately preceding `return v` is skipped as an equivalent integer clamp.
 func TestClamp(t *testing.T) {
 	if Clamp(5, 1, 10) != 5 {
 		t.Error("Clamp(5,1,10) should be 5")

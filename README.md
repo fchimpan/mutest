@@ -51,7 +51,7 @@ Relational Operator Replacement (ROR) — mutating `>`, `>=`, `<`, `<=`, `==`, `
 - **`-threshold`** — CI quality gate (e.g., `-threshold 80` fails if score < 80%)
 - **`-json`** — Machine-readable output for CI pipelines (`-json -v` for NDJSON streaming)
 - **`-dry-run`** — Preview mutations without running tests
-- **Low noise** — Automatically skips generated files (`// Code generated ... DO NOT EDIT.`), unequal compile-time constant ordered comparisons, equivalent local integer clamps (`if x < 1 { x = 1 }`), and simple error propagation (`if err != nil { return err }`)
+- **Low noise** — Automatically skips generated files (`// Code generated ... DO NOT EDIT.`), unequal compile-time constant ordered comparisons, equivalent local clamps / integer min-max returns (`if x < y { x = y }`, `if len(s) > n { s = s[:n] }`, `if a > b { return a }; return b`), and simple error propagation (`if err != nil { return err }`)
 - **Zero dependencies** — Go standard library only
 
 ---
@@ -381,8 +381,8 @@ mutest automatically skips mutations that are known to produce false positives:
 |---------|---------|-------------|
 | Generated file | `// Code generated ... DO NOT EDIT.` | Auto-generated files (`ast.IsGenerated`) are not hand-maintained or editable |
 | Unequal constant ordered check | `unsafe.Sizeof(uintptr(0)) > 4` | At compile time `LHS != RHS`, so `>` and `>=` evaluate to the identical constant boolean |
-| Local integer clamp | `if x < 1 { x = 1 }` | At equality, assigning the same constant leaves the local integer unchanged; no `else` branch |
-| Simple error propagation | `if err != nil { return err }` | Go's idiomatic error propagation — mutating these generates noise without meaningful test gaps |
+| Local clamp / truncation / min-max | `if x < y { x = y }`, `if len(s) > n { s = s[:n] }`, `if a > b { return a }; return b` | At equality, both branches yield the identical integer value or 2-index slice/string; no `else` side effects |
+| Simple error propagation | `if err != nil { return T{}, fmt.Errorf("...: %w", x, err) }` | Go's idiomatic error propagation (direct, `%w`-wrapped with pure args, or named-result naked `return`) — mutating these generates noise without meaningful test gaps |
 
 Comparisons involving `len` or `cap`, including comparisons to zero, are tested: changing `len(s) > 0` to `len(s) >= 0` changes behavior for an empty slice. Clamp skipping excludes floats, map entries, globals, and expressions with side effects.
 

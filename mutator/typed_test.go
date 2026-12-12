@@ -109,6 +109,77 @@ var fmt formatter
 func F(err error)error{if err!=nil{return fmt.Errorf("wrap: %w",err)};return nil}`,
 			want: 1,
 		},
+		{
+			name: "non-err identifier implementing error",
+			src:  "func F(readErr error) error { if readErr != nil { return readErr }; return nil }",
+			want: 0,
+		},
+		{
+			name: "empty composite literal zero struct result",
+			src:  "type Cfg struct{ Port int }; func F(err error) (Cfg, error) { if err != nil { return Cfg{}, err }; return Cfg{}, nil }",
+			want: 0,
+		},
+		{
+			name: "populated composite literal fallback kept",
+			src:  "type Cfg struct{ Port int }; func F(err error) (Cfg, error) { if err != nil { return Cfg{Port: 80}, err }; return Cfg{}, nil }",
+			want: 1,
+		},
+		{
+			name: "multi-arg fmt.Errorf with pure args",
+			src: `import "fmt"
+type Req struct{ Path string }
+func F(r Req, attempt int, closeErr error) error {
+	if closeErr != nil {
+		return fmt.Errorf("close %s (try %d/%d): %w", r.Path, attempt, 1+2, closeErr)
+	}
+	return nil
+}`,
+			want: 0,
+		},
+		{
+			name: "multi-arg fmt.Errorf with call arg kept",
+			src: `import "fmt"
+func sideEffect() int { return 1 }
+func F(err error) error {
+	if err != nil {
+		return fmt.Errorf("failed %d: %w", sideEffect(), err)
+	}
+	return nil
+}`,
+			want: 1,
+		},
+		{
+			name: "escaped percent-w without real wrap verb kept",
+			src: `import "fmt"
+func F(s string, err error) error {
+	if err != nil {
+		return fmt.Errorf("100%%w %s: %v", s, err)
+	}
+	return nil
+}`,
+			want: 1,
+		},
+		{
+			name: "naked return with named error result",
+			src: `func F(step func() error) (n int, err error) {
+	if err = step(); err != nil {
+		return
+	}
+	return 1, nil
+}`,
+			want: 0,
+		},
+		{
+			name: "naked return when checked error is not a named result kept",
+			src: `func F(step func() error) (err error) {
+	innerErr := step()
+	if innerErr != nil {
+		return
+	}
+	return nil
+}`,
+			want: 1,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			fs, f, info := typedFile(t, tt.src)
