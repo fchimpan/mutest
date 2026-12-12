@@ -61,7 +61,7 @@ func Foo(a, b int, flag bool) bool {
 
 	// Both mutations should be instrumented, the inner > call nested inside
 	// the outer == flip.
-	if !strings.Contains(result, "(((_mutest_cmp_1(a, b) != false)) == flag) != _mutest_on(2)") {
+	if !strings.Contains(result, "(((_mutest_cmp_1(a, b) != (0 == 1))) == flag) != _mutest_on(2)") {
 		t.Errorf("expected inner > call nested in outer == flip, got:\n%s", result)
 	}
 
@@ -179,7 +179,7 @@ func Baz(a, b int, flag, expected bool) bool {
 	mustParseInstrumented(t, out)
 
 	// All three mutations should be present, nested innermost to outermost.
-	want := "(((((_mutest_cmp_1(a, b) != false)) == flag) != _mutest_on(2)) != expected) != _mutest_on(3)"
+	want := "(((((_mutest_cmp_1(a, b) != (0 == 1))) == flag) != _mutest_on(2)) != expected) != _mutest_on(3)"
 	if !strings.Contains(result, want) {
 		t.Errorf("expected %s, got:\n%s", want, result)
 	}
@@ -287,8 +287,44 @@ func TestGenerateRuntime_MutationSwitch(t *testing.T) {
 	if !strings.Contains(runtime, "func _mutest_on(id int) bool {\n\t_mutest_init()\n\treturn _mutest_active == id\n}") {
 		t.Errorf("expected initializing _mutest_on, got:\n%s", runtime)
 	}
+	if !strings.Contains(runtime, "func init() {\n\t_mutest_init()\n}") {
+		t.Errorf("expected eager package init() calling _mutest_init(), got:\n%s", runtime)
+	}
+	for _, alias := range []string{`_mutest_os "os"`, `_mutest_strconv "strconv"`, `_mutest_sync "sync"`} {
+		if !strings.Contains(runtime, alias) {
+			t.Errorf("expected aliased import %s in runtime, got:\n%s", alias, runtime)
+		}
+	}
 	if strings.Contains(runtime, `"cmp"`) {
 		t.Errorf("cmp must not be imported without cmp helpers, got:\n%s", runtime)
+	}
+}
+
+func TestInstrumentFile_UnparenthesizedNested(t *testing.T) {
+	// `a > b == flag` without parentheses around `a > b`: both BinaryExprs
+	// share the exact same start offset (`a`), exercising the `>=` / `<=`
+	// boundaries of interval containment in instrumentFile.
+	src := []byte(`package repro
+
+func Unparen(a, b int, flag bool) bool {
+	return a > b == flag
+}
+`)
+	points := []mutator.MutationPoint{
+		{File: "repro.go", Package: "repro", NodeID: 0, Original: token.EQL, Mutated: token.NEQ, MutestID: 2, Desc: "== to !="},
+		{File: "repro.go", Package: "repro", NodeID: 1, Original: token.GTR, Mutated: token.GEQ, MutestID: 1, Desc: "> to >="},
+	}
+	out, helpers, err := instrumentFile(src, "repro.go", points)
+	if err != nil {
+		t.Fatalf("instrumentFile: %v", err)
+	}
+	mustParseInstrumented(t, out)
+	want := "((_mutest_cmp_1(a, b) != (0 == 1)) == flag) != _mutest_on(2)"
+	if !strings.Contains(string(out), want) {
+		t.Errorf("expected %s, got:\n%s", want, string(out))
+	}
+	if len(helpers) != 1 {
+		t.Errorf("expected 1 helper, got %d", len(helpers))
 	}
 }
 
@@ -472,5 +508,40 @@ func TestInstrumentAll_CleansPartialFailure(t *testing.T) {
 	}
 	if len(entries) != 0 {
 		t.Fatalf("leaked temporary directories: %v", entries)
+	}
+}
+
+func TestBuildTestBinary_GOPATHAdHocDirectory(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("GO111MODULE", "off")
+	t.Setenv("GOWORK", "off")
+	for name, content := range map[string]string{
+		"lib.go":      "package adhoc\n\nfunc Positive(n int) bool { return n > 0 }\n",
+		"lib_test.go": "package adhoc\n\nimport \"testing\"\n\nfunc TestPositive(t *testing.T) { if !Positive(1) || Positive(0) { t.Fail() } }\n",
+	} {
+		if err := os.WriteFile(filepath.Join(tmpDir, name), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chdir(t, tmpDir)
+
+	eng := New([]string{"."}, &mutator.ComparisonMutator{})
+	points, err := eng.DiscoverAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pkgs, err := eng.InstrumentAll(points)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { CleanupInstrumented(pkgs) })
+
+	if err := eng.BuildTestBinaries(context.Background(), pkgs, 2); err != nil {
+		t.Fatalf("BuildTestBinaries in GO111MODULE=off ad-hoc dir failed: %v", err)
+	}
+	for _, pkg := range pkgs {
+		if pkg.BinaryPath == "" {
+			t.Fatal("expected BinaryPath to be populated")
+		}
 	}
 }

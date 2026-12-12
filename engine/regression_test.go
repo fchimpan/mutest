@@ -38,7 +38,7 @@ func TestDiscoverDependencyConstants(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte("package app\nimport \"example.org/dep\"\nfunc F() bool {return dep.Huge > 0}\n"), 0644); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte("package app\nimport \"example.org/dep\"\nfunc F() bool {return dep.Huge <= 1<<100 && dep.Huge > 0}\n"), 0644); err != nil {
 				t.Fatal(err)
 			}
 			chdir(t, dir)
@@ -64,7 +64,7 @@ func TestDiscoverRelativeImports(t *testing.T) {
 	for name, src := range map[string]string{
 		"lib.go": `package p
 import "./dep"
-func F() bool {return dep.Huge > 0}
+func F() bool {return dep.Huge <= 1<<100 && dep.Huge > 0}
 `,
 		"dep/dep.go": "package dep\nconst Huge=1<<100\n",
 	} {

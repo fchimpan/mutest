@@ -46,12 +46,12 @@ Relational Operator Replacement (ROR) — mutating `>`, `>=`, `<`, `<=`, `==`, `
 - **Fast** — One build per package, all mutants activated at runtime. No per-mutant recompilation
 - **Parallel execution** — Worker pool bounded by CPU cores
 - **`go test`-compatible** — `--- KILLED:` / `--- SURVIVED:` output; `-v`, `-run`, `-timeout` work as expected
-- **`//mutest:skip`** — Exclude functions, blocks (`if`/`for`/`switch`/`select`), or individual lines from mutation
+- **`//mutest:skip`** — Exclude functions, blocks (`if`/`for`/`switch`/`select`/closures), or individual lines from mutation
 - **`-diff`** — Only mutate lines changed relative to a git ref (e.g., `-diff origin/main`)
 - **`-threshold`** — CI quality gate (e.g., `-threshold 80` fails if score < 80%)
 - **`-json`** — Machine-readable output for CI pipelines (`-json -v` for NDJSON streaming)
 - **`-dry-run`** — Preview mutations without running tests
-- **Low noise** — Automatically skips equivalent local integer clamps (`if x < 1 { x = 1 }`) and simple error propagation (`if err != nil { return err }`)
+- **Low noise** — Automatically skips generated files (`// Code generated ... DO NOT EDIT.`), unequal compile-time constant ordered comparisons, equivalent local integer clamps (`if x < 1 { x = 1 }`), and simple error propagation (`if err != nil { return err }`)
 - **Zero dependencies** — Go standard library only
 
 ---
@@ -329,7 +329,7 @@ func compare(a, b int) int {
 }
 ```
 
-> **Note:** When `//mutest:skip` is placed on a block statement (`if`/`for`/`switch`/`select`), it skips the entire block including nested statements. At the end of any other line, it skips only that line. Placed alone on its own line, it skips the line immediately following it (the whole block, if that line opens one) — it never affects its own comment-only line, since there is no code there to skip.
+> **Note:** When `//mutest:skip` is placed on a block statement (`if`/`for`/`switch`/`select`) or closure (`func(...) { ... }`), it skips the entire block including nested statements. At the end of any other line, it skips only that line. Placed alone on its own line (optionally followed by explanatory comment lines), it skips the first code line immediately following the comment group (the whole block, if that line opens one).
 
 ### Dry-Run Mode
 
@@ -379,6 +379,8 @@ mutest automatically skips mutations that are known to produce false positives:
 
 | Pattern | Example | Why skipped |
 |---------|---------|-------------|
+| Generated file | `// Code generated ... DO NOT EDIT.` | Auto-generated files (`ast.IsGenerated`) are not hand-maintained or editable |
+| Unequal constant ordered check | `unsafe.Sizeof(uintptr(0)) > 4` | At compile time `LHS != RHS`, so `>` and `>=` evaluate to the identical constant boolean |
 | Local integer clamp | `if x < 1 { x = 1 }` | At equality, assigning the same constant leaves the local integer unchanged; no `else` branch |
 | Simple error propagation | `if err != nil { return err }` | Go's idiomatic error propagation — mutating these generates noise without meaningful test gaps |
 

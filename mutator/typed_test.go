@@ -27,10 +27,35 @@ func typedFile(t *testing.T, src string) (*token.FileSet, *ast.File, *types.Info
 }
 
 func TestTypedComparisonDistinguishesConstants(t *testing.T) {
-	fs, f, info := typedFile(t, `func F(x int) bool {return 1<<100 > 0 && x < 1}`)
+	fs, f, info := typedFile(t, `func F(x int) bool {return 1<<100 <= 1<<100 && x < 1}`)
 	points := (&mutator.ComparisonMutator{}).DiscoverTyped(fs, f, "p.go", "p", info)
 	if len(points) != 2 || !points[0].Constant || points[1].Constant {
 		t.Fatalf("constant and runtime operands confused: %+v", points)
+	}
+}
+
+func TestTypedComparisonSkipsUnequalConstants(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		src  string
+		want int
+	}{
+		{"unequal_huge_int", `func F() bool { return 1<<100 > 0 }`, 0},
+		{"unequal_float_precision", `func F() bool { return 9007199254740992.0 < 9007199254740993.0 }`, 0},
+		{"unequal_sizeof", `import "unsafe"; func F() bool { return unsafe.Sizeof(byte(0)) < 4 }`, 0},
+		{"equal_huge_int_kept", `func F() bool { return 1<<100 <= 1<<100 }`, 1},
+		{"equal_sizeof_kept", `import "unsafe"; func F() bool { return unsafe.Sizeof(int(0)) >= unsafe.Sizeof(uintptr(0)) }`, 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			fs, f, info := typedFile(t, tt.src)
+			points := (&mutator.ComparisonMutator{}).DiscoverTyped(fs, f, "p.go", "p", info)
+			if len(points) != tt.want {
+				t.Fatalf("got %d points, want %d: %+v", len(points), tt.want, points)
+			}
+			if tt.want == 1 && !points[0].Constant {
+				t.Fatalf("expected kept constant boundary to have Constant=true: %+v", points[0])
+			}
+		})
 	}
 }
 

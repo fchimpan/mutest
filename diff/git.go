@@ -113,7 +113,19 @@ func repoRootContext(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("getwd: %w", err)
 	}
-	return filepath.Join(cwd, strings.TrimSpace(string(out))), nil
+	candidate := filepath.Join(cwd, strings.TrimSpace(string(out)))
+	// If cwd is a symlink directly to a subdirectory inside a repository
+	// (e.g. ln -s /repo/sub /tmp/link_sub), lexical filepath.Join escapes to
+	// /tmp rather than /repo. Verify candidate resolves to the real top-level
+	// root, falling back to the physical root when it does not.
+	if topOut, topErr := process.Command(ctx, "git", "rev-parse", "--show-toplevel").Output(); topErr == nil {
+		if topReal, err := filepath.EvalSymlinks(strings.TrimSpace(string(topOut))); err == nil {
+			if candReal, err := filepath.EvalSymlinks(candidate); err != nil || candReal != topReal {
+				return topReal, nil
+			}
+		}
+	}
+	return candidate, nil
 }
 
 // parseDiffOutput parses unified diff output (with --unified=0) and returns
@@ -130,6 +142,7 @@ func parseDiffOutput(output []byte, root string) ChangedLines {
 	var currentFile string
 
 	for line := range strings.SplitSeq(string(output), "\n") {
+		line = strings.TrimSuffix(line, "\r")
 		if p, ok := strings.CutPrefix(line, "+++ "); ok {
 			// git appends a TAB after header paths that contain spaces
 			// (GNU diff convention).
