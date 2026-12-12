@@ -450,3 +450,113 @@ func TestRunInstrumented_ReportsEveryCanceledMutant(t *testing.T) {
 		t.Fatalf("missing events: %+v %v", s, ids)
 	}
 }
+
+func TestEffectiveTimeout(t *testing.T) {
+	tests := []struct {
+		name string
+		base time.Duration
+		cfg  Config
+		want time.Duration
+	}{
+		{
+			name: "auto disabled uses exact cfg.Timeout",
+			base: 20 * time.Millisecond,
+			cfg:  Config{Timeout: 30 * time.Second, AutoTimeout: false},
+			want: 30 * time.Second,
+		},
+		{
+			name: "zero baseline duration falls back to cfg.Timeout",
+			base: 0,
+			cfg:  Config{Timeout: 30 * time.Second, AutoTimeout: true},
+			want: 30 * time.Second,
+		},
+		{
+			name: "fast baseline clamps up to 2s floor",
+			base: 20 * time.Millisecond,
+			cfg:  Config{Timeout: 30 * time.Second, AutoTimeout: true},
+			want: 2 * time.Second,
+		},
+		{
+			name: "medium baseline scales as 5x + 1s",
+			base: 2 * time.Second,
+			cfg:  Config{Timeout: 30 * time.Second, AutoTimeout: true},
+			want: 11 * time.Second,
+		},
+		{
+			name: "slow baseline caps at cfg.Timeout ceiling",
+			base: 10 * time.Second,
+			cfg:  Config{Timeout: 30 * time.Second, AutoTimeout: true},
+			want: 30 * time.Second,
+		},
+		{
+			name: "ceiling below minAutoTimeout still caps at cfg.Timeout",
+			base: 20 * time.Millisecond,
+			cfg:  Config{Timeout: 500 * time.Millisecond, AutoTimeout: true},
+			want: 500 * time.Millisecond,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			pkg := &engine.InstrumentedPackage{BaselineDuration: tt.base}
+			if got := effectiveTimeout(pkg, tt.cfg); got != tt.want {
+				t.Errorf("effectiveTimeout() = %s, want %s", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseHitBitmapAndUnreachedSkip(t *testing.T) {
+	if got := parseHitBitmap(nil); got != nil {
+		t.Errorf("empty bitmap: got %v, want nil", got)
+	}
+	if got := parseHitBitmap([]byte{0, 1}); got != nil {
+		t.Errorf("missing header sentinel: got %v, want nil", got)
+	}
+	bm := parseHitBitmap([]byte{1, 1, 0, 1})
+	if bm == nil || !bm[1] || bm[2] || !bm[3] {
+		t.Fatalf("unexpected decoded bitmap: %v", bm)
+	}
+
+	// Unreached mutant must skip process execution even if stub would fail.
+	t.Setenv("MUTEST_STUB", "fail")
+	pkg := &engine.InstrumentedPackage{
+		ImportPath: "example.com/hit",
+		BinaryPath: stubBin,
+		Reached:    map[int]bool{1: true},
+		Mutations: []mutator.MutationPoint{
+			{MutestID: 1, File: "/x/lib.go", Line: 1},
+			{MutestID: 2, File: "/x/lib.go", Line: 2},
+		},
+	}
+	s, _ := runPkgs(t, context.Background(), Config{Workers: 1, Timeout: 5 * time.Second}, pkg)
+	if s.Total != 2 || s.Killed != 1 || s.Survived != 1 {
+		t.Fatalf("expected 1 killed (reached) and 1 survived (unreached), got %+v", s)
+	}
+	if s.Results[1].Output != "mutant not reached during baseline" {
+		t.Errorf("unexpected output for unreached mutant: %q", s.Results[1].Output)
+	}
+}
+
+func TestVerifyBaseline_PopulatesReachedWhenTempDirSet(t *testing.T) {
+	t.Setenv("MUTEST_STUB", "pass")
+	tmp := t.TempDir()
+	// Pre-populate a hit file to verify VerifyBaseline reads TempDir/baseline.hits
+	// and records BaselineDuration.
+	if err := os.WriteFile(filepath.Join(tmp, "baseline.hits"), []byte{1, 0, 1}, 0600); err != nil {
+		t.Fatal(err)
+	}
+	pkg := &engine.InstrumentedPackage{
+		ImportPath: "example.com/withhits",
+		BinaryPath: stubBin,
+		TempDir:    tmp,
+	}
+	if err := VerifyBaseline(context.Background(), map[string]*engine.InstrumentedPackage{pkg.ImportPath: pkg}, Config{Workers: 1, Timeout: 5 * time.Second}); err != nil {
+		t.Fatal(err)
+	}
+	if pkg.BaselineDuration <= 0 {
+		t.Errorf("expected positive BaselineDuration, got %s", pkg.BaselineDuration)
+	}
+	if pkg.Reached == nil || pkg.Reached[1] || !pkg.Reached[2] {
+		t.Errorf("expected Reached={2:true}, got %v", pkg.Reached)
+	}
+}

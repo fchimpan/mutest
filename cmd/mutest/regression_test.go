@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	mutest "github.com/fchimpan/mutest/cmd/mutest"
 	"github.com/fchimpan/mutest/output"
@@ -466,6 +467,127 @@ func TestValidateBoundary(t *testing.T) {
 	if s.Total != 1 || s.Killed != 1 {
 		t.Fatalf("expected total=1 killed=1, got %+v", s)
 	}
+}
+
+func TestPhase3_UnreachedMutantsSkipExecution(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.com/hitmap\ngo 1.24.0\n",
+		"lib.go": `package hitmap
+
+func Reached(n int) bool   { return n > 0 }
+func DeadOrder(n int) bool { return n < 10 }
+func DeadEq(n int) bool    { return n == 42 }
+func DeadConst() bool      { return 1<<100 <= 1<<100 }
+`,
+		"lib_test.go": `package hitmap
+
+import (
+	"testing"
+	"time"
+)
+
+func TestReached(t *testing.T) {
+	time.Sleep(250 * time.Millisecond)
+	if !Reached(1) || Reached(0) {
+		t.Fatal("boundary")
+	}
+}
+`,
+	})
+	chdir(t, dir)
+
+	var out, diag bytes.Buffer
+	err := mutest.Run(context.Background(), []string{"-json", "-workers", "1", "./..."}, &out, &diag)
+	if !errors.Is(err, mutest.ErrTestsFailed) {
+		t.Fatalf("expected ErrTestsFailed for unreached survivors, got %v\nstderr=%s", err, diag.String())
+	}
+	var s output.JSONSummary
+	if err := json.Unmarshal(out.Bytes(), &s); err != nil {
+		t.Fatal(err)
+	}
+	if s.Total != 4 || s.Killed != 1 || s.Survived != 3 {
+		t.Fatalf("unexpected summary: %+v", s)
+	}
+	survivedZeroDur := 0
+	for _, r := range s.Results {
+		if r.Status == "survived" && r.Duration == "0s" {
+			survivedZeroDur++
+		}
+	}
+	if survivedZeroDur != 3 {
+		t.Fatalf("expected all 3 unreached mutants to be skipped in 0s without spawning test binary, got results=%+v", s.Results)
+	}
+}
+
+func TestPhase3_AutoDynamicTimeoutAndExplicitOverride(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.com/autotimeout\ngo 1.24.0\n",
+		"lib.go": `package autotimeout
+
+func Countdown(n int) int {
+	steps := 0
+	for n > 0 {
+		if n > 0 {
+			n--
+			steps++
+		}
+	}
+	return steps
+}
+`,
+		"lib_test.go": `package autotimeout
+
+import "testing"
+
+func TestCountdown(t *testing.T) {
+	if got := Countdown(3); got != 3 {
+		t.Fatalf("got %d, want 3", got)
+	}
+}
+`,
+	})
+	chdir(t, dir)
+
+	t.Run("default_cli_uses_dynamic_timeout_well_below_30s", func(t *testing.T) {
+		// Mutating `n > 0` to `n >= 0` creates an infinite loop (`n` oscillates 0 -> -1 -> ...).
+		// With default CLI flags (no explicit -timeout), dynamic timeout calibrated from the
+		// fast (<50ms) baseline must terminate the hang in ~2s instead of waiting 30s.
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+
+		var out, diag bytes.Buffer
+		err := mutest.Run(ctx, []string{"-json", "-workers", "1", "-run", "TestCountdown", "./..."}, &out, &diag)
+		if err != nil && !errors.Is(err, mutest.ErrTestsFailed) {
+			t.Fatalf("expected dynamic timeout to finish within 6s without context cancellation, got err=%v\nstderr=%s", err, diag.String())
+		}
+		var s output.JSONSummary
+		if err := json.Unmarshal(out.Bytes(), &s); err != nil {
+			t.Fatal(err)
+		}
+		if s.TimedOut == 0 {
+			t.Fatalf("expected infinite-loop mutant to be classified TimedOut, got %+v", s)
+		}
+	})
+
+	t.Run("explicit_timeout_flag_is_respected", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		var out, diag bytes.Buffer
+		err := mutest.Run(ctx, []string{"-json", "-workers", "1", "-timeout", "300ms", "./..."}, &out, &diag)
+		if err != nil && !errors.Is(err, mutest.ErrTestsFailed) {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		var s output.JSONSummary
+		if err := json.Unmarshal(out.Bytes(), &s); err != nil {
+			t.Fatal(err)
+		}
+		if s.TimedOut == 0 {
+			t.Fatalf("expected explicit 300ms timeout to trigger TimedOut, got %+v", s)
+		}
+	})
 }
 
 func writeFiles(t *testing.T, dir string, files map[string]string) {

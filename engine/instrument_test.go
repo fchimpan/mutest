@@ -284,7 +284,7 @@ func Catch(sentinel any, f func()) (caught bool) {
 func TestGenerateRuntime_MutationSwitch(t *testing.T) {
 	runtime := string(generateRuntime("repro", nil))
 
-	if !strings.Contains(runtime, "func _mutest_on(id int) bool {\n\t_mutest_init()\n\treturn _mutest_active == id\n}") {
+	if !strings.Contains(runtime, "func _mutest_on(id int) bool {\n\t_mutest_init()\n\t_mutest_record_hit(id)\n\treturn _mutest_active == id\n}") {
 		t.Errorf("expected initializing _mutest_on, got:\n%s", runtime)
 	}
 	if !strings.Contains(runtime, "func init() {\n\t_mutest_init()\n}") {

@@ -86,6 +86,12 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		}
 		return err
 	}
+	timeoutExplicit := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "timeout" {
+			timeoutExplicit = true
+		}
+	})
 
 	if *showVersion {
 		v, c, d := resolveVersion()
@@ -107,6 +113,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		Patterns:           patterns,
 		Workers:            *workers,
 		Timeout:            *timeout,
+		AutoTimeout:        !timeoutExplicit,
 		Verbose:            *verbose,
 		Run:                *runFlag,
 		JSON:               *jsonOutput,
@@ -206,9 +213,10 @@ func run(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) (retE
 	}
 
 	runCfg := runner.Config{
-		Workers: cfg.Workers,
-		Timeout: cfg.Timeout,
-		Run:     cfg.Run,
+		Workers:     cfg.Workers,
+		Timeout:     cfg.Timeout,
+		AutoTimeout: cfg.AutoTimeout,
+		Run:         cfg.Run,
 	}
 
 	// Baseline (F4): tests must pass with no mutation active, otherwise every

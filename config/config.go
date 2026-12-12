@@ -12,6 +12,7 @@ type Config struct {
 	Patterns           []string
 	Workers            int
 	Timeout            time.Duration
+	AutoTimeout        bool
 	Verbose            bool
 	Run                string
 	JSON               bool

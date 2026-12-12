@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fchimpan/mutest/internal/process"
 	"github.com/fchimpan/mutest/mutator"
@@ -24,13 +25,15 @@ import (
 // InstrumentedPackage represents a package with all mutations embedded
 // in a single instrumented build.
 type InstrumentedPackage struct {
-	ImportPath  string
-	BinaryPath  string
-	Dir         string // absolute package source directory; used as the test binary's cwd
-	Mutations   []mutator.MutationPoint
-	NoTests     bool // true when the package has no test files (no binary is built)
-	TempDir     string
-	OverlayPath string
+	ImportPath       string
+	BinaryPath       string
+	Dir              string // absolute package source directory; used as the test binary's cwd
+	Mutations        []mutator.MutationPoint
+	NoTests          bool          // true when the package has no test files (no binary is built)
+	Reached          map[int]bool  // 1-based MutestIDs reached during VerifyBaseline; nil if not recorded
+	BaselineDuration time.Duration // wall-clock duration of VerifyBaseline for this package
+	TempDir          string
+	OverlayPath      string
 }
 
 // helperSpec describes a generated _mutest_cmp_N helper function.
@@ -138,7 +141,7 @@ func (e *Engine) instrumentPackage(importPath string, points []mutator.MutationP
 	if _, err := os.Stat(runtimeVirtualPath); err == nil {
 		return nil, fmt.Errorf("cannot instrument %s: a file named mutest_runtime.go already exists; please rename it", importPath)
 	}
-	runtimeSrc := generateRuntime(pkgName, allHelpers)
+	runtimeSrc := generateRuntime(pkgName, allHelpers, len(points))
 	runtimeTempPath := filepath.Join(tempDir, "mutest_runtime.go")
 	if err := os.WriteFile(runtimeTempPath, runtimeSrc, 0644); err != nil {
 		return nil, err
@@ -368,7 +371,15 @@ func textWithInnerRepls(src []byte, start, end int, built map[[2]int]replacement
 }
 
 // generateRuntime generates the mutest_runtime.go file content.
-func generateRuntime(pkg string, helpers []helperSpec) []byte {
+func generateRuntime(pkg string, helpers []helperSpec, maxIDs ...int) []byte {
+	maxID := 0
+	if len(maxIDs) > 0 {
+		maxID = maxIDs[0]
+	}
+	for _, h := range helpers {
+		maxID = max(maxID, h.ID)
+	}
+
 	var b strings.Builder
 
 	b.WriteString("package " + pkg + "\n\n")
@@ -377,6 +388,7 @@ func generateRuntime(pkg string, helpers []helperSpec) []byte {
 	b.WriteString("\t_mutest_os \"os\"\n")
 	b.WriteString("\t_mutest_strconv \"strconv\"\n")
 	b.WriteString("\t_mutest_sync \"sync\"\n")
+	b.WriteString("\t_mutest_atomic \"sync/atomic\"\n")
 	b.WriteString(")\n\n")
 
 	// Use sync.Once to ensure _mutest_active is initialized before first use,
@@ -384,8 +396,10 @@ func generateRuntime(pkg string, helpers []helperSpec) []byte {
 	// _mutest_init() in package init() so MUTEST_ID is latched before TestMain
 	// or any test can clear environment variables (e.g. os.Clearenv()).
 	b.WriteString("var (\n")
-	b.WriteString("\t_mutest_active int\n")
-	b.WriteString("\t_mutest_once   _mutest_sync.Once\n")
+	b.WriteString("\t_mutest_active   int\n")
+	b.WriteString("\t_mutest_hit_file *_mutest_os.File\n")
+	fmt.Fprintf(&b, "\t_mutest_hits     [%d]_mutest_atomic.Bool\n", maxID+1)
+	b.WriteString("\t_mutest_once     _mutest_sync.Once\n")
 	b.WriteString(")\n\n")
 	b.WriteString("func init() {\n")
 	b.WriteString("\t_mutest_init()\n")
@@ -395,11 +409,31 @@ func generateRuntime(pkg string, helpers []helperSpec) []byte {
 	b.WriteString("\t\tif s := _mutest_os.Getenv(\"MUTEST_ID\"); s != \"\" {\n")
 	b.WriteString("\t\t\t_mutest_active, _ = _mutest_strconv.Atoi(s)\n")
 	b.WriteString("\t\t}\n")
+	b.WriteString("\t\tif p := _mutest_os.Getenv(\"MUTEST_HIT_FILE\"); p != \"\" {\n")
+	b.WriteString("\t\t\tif f, err := _mutest_os.OpenFile(p, _mutest_os.O_WRONLY|_mutest_os.O_CREATE, 0600); err == nil {\n")
+	b.WriteString("\t\t\t\tvar hdr [1]byte = [1]byte{1}\n")
+	b.WriteString("\t\t\t\tif _, werr := f.WriteAt(hdr[:], 0); werr == nil {\n")
+	b.WriteString("\t\t\t\t\t_mutest_hit_file = f\n")
+	b.WriteString("\t\t\t\t} else {\n")
+	b.WriteString("\t\t\t\t\t_ = f.Close()\n")
+	b.WriteString("\t\t\t\t}\n")
+	b.WriteString("\t\t\t}\n")
+	b.WriteString("\t\t}\n")
 	b.WriteString("\t})\n")
+	b.WriteString("}\n\n")
+
+	b.WriteString("func _mutest_record_hit(id int) {\n")
+	b.WriteString("\tif _mutest_hit_file != nil && id > 0 && id < len(_mutest_hits) {\n")
+	b.WriteString("\t\tif !_mutest_hits[id].Load() && _mutest_hits[id].CompareAndSwap(false, true) {\n")
+	b.WriteString("\t\t\tvar b [1]byte = [1]byte{1}\n")
+	b.WriteString("\t\t\t_, _ = _mutest_hit_file.WriteAt(b[:], int64(id))\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t}\n")
 	b.WriteString("}\n\n")
 
 	b.WriteString("func _mutest_on(id int) bool {\n")
 	b.WriteString("\t_mutest_init()\n")
+	b.WriteString("\t_mutest_record_hit(id)\n")
 	b.WriteString("\treturn _mutest_active == id\n")
 	b.WriteString("}\n")
 
@@ -410,6 +444,7 @@ func generateRuntime(pkg string, helpers []helperSpec) []byte {
 		b.WriteString("\n")
 		fmt.Fprintf(&b, "func _mutest_cmp_%d[T _mutest_ordered](a, b T) bool {\n", h.ID)
 		b.WriteString("\t_mutest_init()\n")
+		fmt.Fprintf(&b, "\t_mutest_record_hit(%d)\n", h.ID)
 		fmt.Fprintf(&b, "\tif _mutest_active == %d {\n", h.ID)
 		fmt.Fprintf(&b, "\t\treturn a %s b\n", h.Mutated.String())
 		b.WriteString("\t}\n")
