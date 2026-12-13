@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -41,9 +42,11 @@ type Summary struct {
 
 // Config controls runner behavior.
 type Config struct {
-	Workers int
-	Timeout time.Duration
-	Run     string // -run regex passed to go test
+	Workers     int
+	Timeout     time.Duration
+	AutoTimeout bool   // scale per-package timeout from VerifyBaseline duration, capped by Timeout
+	Run         string // -run regex passed to go test
+	Short       bool   // pass -test.short to test binaries
 }
 
 // ProgressFunc is called after each mutant is tested. It may be nil.
@@ -150,15 +153,55 @@ launch:
 // a genuine test failure — and the runner's classifier (F1) would misreport
 // a TimedOut mutant as KILLED. Padding by a fixed margin makes the context
 // deadline always win, so classification is deterministic.
-const testTimeoutBackstop = 5 * time.Second
+const (
+	testTimeoutBackstop   = 5 * time.Second
+	minAutoTimeout        = 2 * time.Second
+	autoTimeoutMultiplier = 5
+	autoTimeoutPadding    = time.Second
+)
 
-// testArgs returns the go test flags shared by mutant and baseline runs.
+// effectiveTimeout returns the per-mutant timeout for pkg. When AutoTimeout is
+// enabled and VerifyBaseline recorded a positive BaselineDuration, it scales
+// the timeout to max(2s, 5*BaselineDuration + 1s), capped by cfg.Timeout.
+func effectiveTimeout(pkg *engine.InstrumentedPackage, cfg Config) time.Duration {
+	if !cfg.AutoTimeout || pkg.BaselineDuration <= 0 {
+		return cfg.Timeout
+	}
+	scaled := max(minAutoTimeout, time.Duration(autoTimeoutMultiplier)*pkg.BaselineDuration+autoTimeoutPadding)
+	return min(scaled, cfg.Timeout)
+}
+
+// testArgs returns the go test flags shared by baseline and fixed-timeout runs.
 func testArgs(cfg Config) []string {
-	args := []string{"-test.failfast", "-test.count=1", fmt.Sprintf("-test.timeout=%s", cfg.Timeout+testTimeoutBackstop)}
-	if cfg.Run != "" {
-		args = append(args, "-test.run", cfg.Run)
+	return testArgsWithTimeout(cfg.Timeout, cfg.Run, cfg.Short)
+}
+
+func testArgsWithTimeout(timeout time.Duration, run string, short bool) []string {
+	args := []string{"-test.failfast", "-test.count=1", fmt.Sprintf("-test.timeout=%s", timeout+testTimeoutBackstop)}
+	if short {
+		args = append(args, "-test.short")
+	}
+	if run != "" {
+		args = append(args, "-test.run", run)
 	}
 	return args
+}
+
+// parseHitBitmap decodes a baseline hit file written by mutest_runtime.go.
+// Byte 0 is a header sentinel (1 = instrumented runtime initialized); bytes
+// 1..N are non-zero for each MutestID reached during the baseline run. Returns
+// nil when the sentinel is absent (e.g. non-instrumented stub binaries).
+func parseHitBitmap(data []byte) map[int]bool {
+	if len(data) == 0 || data[0] != 1 {
+		return nil
+	}
+	reached := make(map[int]bool)
+	for id := 1; id < len(data); id++ {
+		if data[id] != 0 {
+			reached[id] = true
+		}
+	}
+	return reached
 }
 
 // VerifyBaseline runs each package's test binary once WITHOUT any mutation
@@ -187,6 +230,12 @@ launch:
 			defer wg.Done()
 			defer func() { <-sem }()
 
+			var hitPath string
+			if p.TempDir != "" {
+				hitPath = filepath.Join(p.TempDir, "baseline.hits")
+			}
+
+			baseStart := time.Now()
 			testCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
 			defer cancel()
 
@@ -195,7 +244,7 @@ launch:
 			// Neutralize any MUTEST_ID inherited from the caller's environment:
 			// ID 0 activates no mutation (helper IDs are 1-based), and os/exec
 			// keeps the last duplicate key, so this append always wins.
-			cmd.Env = append(os.Environ(), "MUTEST_ID=0")
+			cmd.Env = append(os.Environ(), "MUTEST_ID=0", "MUTEST_HIT_FILE="+hitPath)
 			output, err := process.CombinedOutput(cmd, 64<<10)
 			if err != nil {
 				mu.Lock()
@@ -203,6 +252,13 @@ launch:
 					firstErr = fmt.Errorf("package %s: baseline tests failed: %w\n%s", p.ImportPath, err, trimBaselineOutput(output))
 				}
 				mu.Unlock()
+				return
+			}
+			p.BaselineDuration = time.Since(baseStart)
+			if hitPath != "" {
+				if hitData, rerr := os.ReadFile(hitPath); rerr == nil {
+					p.Reached = parseHitBitmap(hitData)
+				}
 			}
 		}(pkg)
 	}
@@ -233,15 +289,19 @@ func testMutantRuntime(ctx context.Context, pkg *engine.InstrumentedPackage, pt 
 	if pkg.NoTests {
 		return Result{Point: pt, Output: "package has no test files"}
 	}
+	if pkg.Reached != nil && !pkg.Reached[pt.MutestID] {
+		return Result{Point: pt, Output: "mutant not reached during baseline"}
+	}
 
 	start := time.Now()
 
-	testCtx, cancel := context.WithTimeout(ctx, cfg.Timeout)
+	timeout := effectiveTimeout(pkg, cfg)
+	testCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := process.Command(testCtx, pkg.BinaryPath, testArgs(cfg)...)
+	cmd := process.Command(testCtx, pkg.BinaryPath, testArgsWithTimeout(timeout, cfg.Run, cfg.Short)...)
 	cmd.Dir = pkg.Dir
-	cmd.Env = append(os.Environ(), fmt.Sprintf("MUTEST_ID=%d", pt.MutestID))
+	cmd.Env = append(os.Environ(), fmt.Sprintf("MUTEST_ID=%d", pt.MutestID), "MUTEST_HIT_FILE=")
 	output, err := process.CombinedOutput(cmd, 64<<10)
 
 	// Order matters: a canceled run and a timed-out run both kill the process

@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+
+	"github.com/fchimpan/mutest/mutator"
 )
 
 func TestParseDiffOutput(t *testing.T) {
@@ -217,6 +219,26 @@ index aaa..bbb 100644
 			root: "/repo",
 			want: ChangedLines{
 				"/repo/has space.go": {3: true},
+			},
+		},
+		{
+			name: "CRLF diff output strips carriage returns from paths and hunks",
+			input: "diff --git a/calc.go b/calc.go\r\n" +
+				"index abc..def 100644\r\n" +
+				"--- a/calc.go\r\n" +
+				"+++ b/calc.go\r\n" +
+				"@@ -3,1 +3,1 @@ package main\r\n" +
+				"-var x = 1\r\n" +
+				"+var x = 2\r\n" +
+				"diff --git a/has space.go b/has space.go\r\n" +
+				"--- a/has space.go\t\r\n" +
+				"+++ b/has space.go\t\r\n" +
+				"@@ -5 +5 @@\r\n" +
+				"+var y = 3\r\n",
+			root: "/repo",
+			want: ChangedLines{
+				"/repo/calc.go":      {3: true},
+				"/repo/has space.go": {5: true},
 			},
 		},
 	}
@@ -520,5 +542,39 @@ func TestParseGitDiff_Canceled(t *testing.T) {
 	cancel()
 	if _, err := ParseGitDiffContext(ctx, "base"); err != context.Canceled {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestParseGitDiff_SymlinkedSubdirectory(t *testing.T) {
+	// When cwd is a symlink directly to a subdirectory of a git repo
+	// (e.g. ln -s /real/repo/sub /tmp/link_sub), lexical filepath.Join(cwd, "..")
+	// escapes the git repo into /tmp. ParseGitDiff must still locate the
+	// real git root and FilterPoints must match logical paths under link_sub.
+	const baseLib = "package sub\n\nfunc Old(n int) bool { return n > 100 }\n"
+	repo := setupRepo(t, map[string]string{
+		"sub/go.mod": "module example.com/sub\n\ngo 1.24.0\n",
+		"sub/lib.go": baseLib,
+	})
+	writeRepoFile(t, repo, "sub/lib.go", baseLib+"\nfunc New(n int) bool { return n < 5 }\n")
+
+	linkSub := filepath.Join(t.TempDir(), "link_sub")
+	if err := os.Symlink(filepath.Join(repo, "sub"), linkSub); err != nil {
+		t.Skipf("cannot create symlink: %v", err)
+	}
+	chdirRepo(t, linkSub)
+	t.Setenv("PWD", linkSub)
+
+	cl, err := ParseGitDiff("base")
+	if err != nil {
+		t.Fatalf("ParseGitDiff from symlinked subdir failed: %v", err)
+	}
+
+	pts := []mutator.MutationPoint{
+		{File: filepath.Join(linkSub, "lib.go"), Line: 3, Desc: "> to >="},
+		{File: filepath.Join(linkSub, "lib.go"), Line: 5, Desc: "< to <="},
+	}
+	filtered := FilterPoints(pts, cl)
+	if len(filtered) != 1 || filtered[0].Line != 5 {
+		t.Fatalf("expected FilterPoints to match line 5 through symlinked subdir, got %+v (cl=%v)", filtered, cl)
 	}
 }

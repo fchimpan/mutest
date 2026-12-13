@@ -46,12 +46,12 @@ Relational Operator Replacement (ROR) — mutating `>`, `>=`, `<`, `<=`, `==`, `
 - **Fast** — One build per package, all mutants activated at runtime. No per-mutant recompilation
 - **Parallel execution** — Worker pool bounded by CPU cores
 - **`go test`-compatible** — `--- KILLED:` / `--- SURVIVED:` output; `-v`, `-run`, `-timeout` work as expected
-- **`//mutest:skip`** — Exclude functions, blocks (`if`/`for`/`switch`/`select`), or individual lines from mutation
+- **`//mutest:skip`** — Exclude functions, blocks (`if`/`for`/`switch`/`select`/closures), or individual lines from mutation
 - **`-diff`** — Only mutate lines changed relative to a git ref (e.g., `-diff origin/main`)
 - **`-threshold`** — CI quality gate (e.g., `-threshold 80` fails if score < 80%)
 - **`-json`** — Machine-readable output for CI pipelines (`-json -v` for NDJSON streaming)
 - **`-dry-run`** — Preview mutations without running tests
-- **Low noise** — Automatically skips equivalent local integer clamps (`if x < 1 { x = 1 }`) and simple error propagation (`if err != nil { return err }`)
+- **Low noise** — Automatically skips generated files (`// Code generated ... DO NOT EDIT.`), unequal compile-time constant ordered comparisons, equivalent local clamps / integer min-max returns (`if x < y { x = y }`, `if len(s) > n { s = s[:n] }`, `if a > b { return a }; return b`), and simple error propagation (`if err != nil { return err }`)
 - **Zero dependencies** — Go standard library only
 
 ---
@@ -198,8 +198,10 @@ Positional arguments are package patterns (default: `./...`), following the same
 | `-diff` | | Only mutate lines changed relative to this git ref (e.g., `origin/main`) |
 | `-dry-run` | `false` | Discover mutations without running tests |
 | `-run` | | Regexp to pass to `go test -run` |
+| `-tags` | | Comma-separated build tags to pass to `go list` and `go test` |
+| `-short` | `false` | Pass `-test.short` to test binaries |
 | `-workers` | `NumCPU` | Max concurrent package builds / test processes; mutants in one package run sequentially |
-| `-timeout` | `30s` | Per-mutant test timeout |
+| `-timeout` | `30s` | Per-mutant test timeout ceiling (auto-scaled per package from baseline duration unless explicitly set) |
 | `-threshold` | `0` | Minimum kill rate % (0-100); exit 1 if below. 0 = any survived fails |
 | `-skip-err-propagation` | `true` | Skip simple error propagation patterns (`if err != nil { return err }`) |
 | `-version` | | Print version and exit |
@@ -329,7 +331,7 @@ func compare(a, b int) int {
 }
 ```
 
-> **Note:** When `//mutest:skip` is placed on a block statement (`if`/`for`/`switch`/`select`), it skips the entire block including nested statements. At the end of any other line, it skips only that line. Placed alone on its own line, it skips the line immediately following it (the whole block, if that line opens one) — it never affects its own comment-only line, since there is no code there to skip.
+> **Note:** When `//mutest:skip` is placed on a block statement (`if`/`for`/`switch`/`select`) or closure (`func(...) { ... }`), it skips the entire block including nested statements. At the end of any other line, it skips only that line. Placed alone on its own line (optionally followed by explanatory comment lines), it skips the first code line immediately following the comment group (the whole block, if that line opens one).
 
 ### Dry-Run Mode
 
@@ -363,8 +365,8 @@ $ mutest -dry-run -json ./...
 2. **Discover** — Walk the AST to find `ast.BinaryExpr` with `>`, `>=`, `<`, `<=`, `==`, `!=` (respecting `//mutest:skip`)
 3. **Instrument** — Replace each ordered comparison with a generic helper call (e.g., `a > b` → `_mutest_cmp_1(a, b)`) and each equality comparison with a flip of its result (`a == b` → `(a == b) != _mutest_on(1)`; the original comparison stays in place because its operands may legally have different static types, e.g. `any == error`), then generate a runtime file that switches behavior based on `MUTEST_ID`
 4. **Build** — Compile one test binary per package with all mutations embedded
-5. **Verify baseline** — Run each test binary once with **no** mutation active. If any package's tests fail without a mutation, mutest aborts (a broken or flaky suite would otherwise make every mutant a false KILLED)
-6. **Test** — Run the pre-built binary once per mutation with `MUTEST_ID=N`, in a worker pool that runs packages in parallel and mutants within a package sequentially to avoid shared fixture conflicts. Each binary runs with its package directory as the working directory, so `testdata` relative paths resolve
+5. **Verify baseline** — Run each test binary once with **no** mutation active, recording which mutation IDs were actually reached and how long the suite took. If any package's tests fail without a mutation, mutest aborts (a broken or flaky suite would otherwise make every mutant a false KILLED)
+6. **Test** — Mutants never reached during the baseline run are immediately reported `SURVIVED` without spawning a test process. Reached mutants run the pre-built binary once per mutation with `MUTEST_ID=N`, in a worker pool that runs packages in parallel and mutants within a package sequentially to avoid shared fixture conflicts. Unless `-timeout` is explicitly passed, per-package timeouts scale automatically from the measured baseline duration (`max(2s, 5×baseline + 1s)`, capped at `30s`). Each binary runs with its package directory as the working directory, so `testdata` relative paths resolve
 7. **Judge** — `exit 0` = survived (test gap), `exit != 0` = killed (caught), timeout = detected (hung)
 
 Thresholds use the unrounded kill rate. Captured build/test output retains at most the last 64 KiB per process, with a truncation marker when needed. Timeouts cancel the test process tree on Unix and Windows.
@@ -379,8 +381,10 @@ mutest automatically skips mutations that are known to produce false positives:
 
 | Pattern | Example | Why skipped |
 |---------|---------|-------------|
-| Local integer clamp | `if x < 1 { x = 1 }` | At equality, assigning the same constant leaves the local integer unchanged; no `else` branch |
-| Simple error propagation | `if err != nil { return err }` | Go's idiomatic error propagation — mutating these generates noise without meaningful test gaps |
+| Generated file | `// Code generated ... DO NOT EDIT.` | Auto-generated files (`ast.IsGenerated`) are not hand-maintained or editable |
+| Unequal constant ordered check | `unsafe.Sizeof(uintptr(0)) > 4` | At compile time `LHS != RHS`, so `>` and `>=` evaluate to the identical constant boolean |
+| Local clamp / truncation / min-max | `if x < y { x = y }`, `if len(s) > n { s = s[:n] }`, `if a > b { return a }; return b` | At equality, both branches yield the identical integer value or 2-index slice/string; no `else` side effects |
+| Simple error propagation | `if err != nil { return T{}, fmt.Errorf("...: %w", x, err) }` | Go's idiomatic error propagation (direct, `%w`-wrapped with pure args, or named-result naked `return`) — mutating these generates noise without meaningful test gaps |
 
 Comparisons involving `len` or `cap`, including comparisons to zero, are tested: changing `len(s) > 0` to `len(s) >= 0` changes behavior for an empty slice. Clamp skipping excludes floats, map entries, globals, and expressions with side effects.
 

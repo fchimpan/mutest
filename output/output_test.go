@@ -3,6 +3,7 @@ package output
 import (
 	"bytes"
 	"errors"
+	"go/token"
 	"strings"
 	"testing"
 	"time"
@@ -175,5 +176,71 @@ func TestCalcKillRate(t *testing.T) {
 				t.Errorf("CalcKillRate() = %f, want %f", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestFormatSourceSnippetAndPrintReport(t *testing.T) {
+	if code, caret := FormatSourceSnippet("   \t  ", 1, 1); code != "" || caret != "" {
+		t.Errorf("blank line: got (%q, %q), want empty", code, caret)
+	}
+	// Column before trimmed code (e.g. col=1 inside leading tab) omits caret safely.
+	if code, caret := FormatSourceSnippet("\treturn a > b", 1, 1); code != "return a > b" || caret != "" {
+		t.Errorf("leading-col out of range: got (%q, %q)", code, caret)
+	}
+	// Column past end of line (including exact off-by-one byteIdx == len(trimmed)) omits caret safely.
+	if code, caret := FormatSourceSnippet("x>", 3, 1); code != "x>" || caret != "" {
+		t.Errorf("exact past-end col=3: got (%q, %q)", code, caret)
+	}
+	if code, caret := FormatSourceSnippet("\treturn a > b", 99, 1); code != "return a > b" || caret != "" {
+		t.Errorf("trailing-col out of range: got (%q, %q)", code, caret)
+	}
+	// Exact last byte of line (boundary byteIdx == len(trimmed)-1) renders caret.
+	if code, caret := FormatSourceSnippet("x>", 2, 1); code != "x>" || caret != " ^" {
+		t.Errorf("last-byte column: got (%q, %q)", code, caret)
+	}
+	// Exact first byte of trimmed code (boundary byteIdx == 0) renders caret.
+	if code, caret := FormatSourceSnippet("\t>b", 2, 1); code != ">b" || caret != "^" {
+		t.Errorf("first-byte column: got (%q, %q)", code, caret)
+	}
+	// Internal tab and multi-byte UTF-8 rune before operator align caret properly.
+	if code, caret := FormatSourceSnippet("\tif \"年齢\"\t== s {", len("\tif \"年齢\"\t")+1, 2); code != "if \"年齢\"    == s {" || caret != "           ^^" {
+		t.Errorf("internal tab + UTF-8 alignment: got (%q, %q)", code, caret)
+	}
+
+	var buf bytes.Buffer
+	summary := &runner.Summary{
+		Total:    2,
+		Survived: 2,
+		Duration: 10 * time.Millisecond,
+		Results: []runner.Result{
+			{
+				Point: mutator.MutationPoint{
+					File:       "/base/age.go",
+					Line:       4,
+					Column:     13,
+					Original:   token.GEQ,
+					Desc:       ">= to >",
+					SourceLine: "\treturn age >= 18",
+				},
+			},
+			{
+				Point: mutator.MutationPoint{
+					File:       "/base/nocaret.go",
+					Line:       2,
+					Column:     99,
+					Original:   token.GTR,
+					Desc:       "> to >=",
+					SourceLine: "\treturn x > 0",
+				},
+			},
+		},
+	}
+	PrintReport(&buf, summary, NewRelPathCache("/base"))
+	out := buf.String()
+	if !strings.Contains(out, "  1. age.go:4:13  >= to >\n      return age >= 18\n                 ^^\n") {
+		t.Errorf("expected snippet with caret in PrintReport, got:\n%s", out)
+	}
+	if !strings.Contains(out, "  2. nocaret.go:2:99  > to >=\n      return x > 0\n") {
+		t.Errorf("expected code line without caret when column out of bounds, got:\n%s", out)
 	}
 }

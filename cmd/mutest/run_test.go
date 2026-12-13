@@ -640,7 +640,7 @@ func TestRun_NoTestFiles(t *testing.T) {
 	tmpDir := t.TempDir()
 	writeFiles(t, tmpDir, map[string]string{
 		"go.mod":        "module example.com/notestmod\n\ngo 1.21\n",
-		"notest/lib.go": "package notest\n\nfunc Max(a, b int) int {\n\tif a > b {\n\t\treturn a\n\t}\n\treturn b\n}\n",
+		"notest/lib.go": "package notest\n\nfunc IsPositive(n int) bool { return n > 0 }\n",
 	})
 
 	chdir(t, tmpDir)

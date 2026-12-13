@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/fchimpan/mutest/internal/process"
@@ -74,9 +75,15 @@ func checkGoVersion(mod *goModule) error {
 type Engine struct {
 	mutators    []mutator.Mutator
 	patterns    []string          // package patterns (e.g. "./...", "./pkg/calc")
+	buildTags   string            // optional comma-separated build tags for go list / go test
 	sourceCache map[string][]byte // file path → source bytes
 	importPaths map[string]string // file path → import path
 	packages    []goPackage
+}
+
+// SetBuildTags configures build tags forwarded to `go list` and `go test -c`.
+func (e *Engine) SetBuildTags(tags string) {
+	e.buildTags = tags
 }
 
 // New creates an Engine for the given package patterns with the given mutators.
@@ -149,11 +156,18 @@ func (e *Engine) DiscoverAllContext(ctx context.Context) ([]mutator.MutationPoin
 		// FakeImportC cannot fully type-check C declarations. Keep unknown sites
 		// rather than using incomplete type information to exclude them.
 		if typeErr != nil && len(pkg.CgoFiles) == 0 {
+			if isExportVersionSkew(typeErr) {
+				return nil, fmt.Errorf("type check %s: %w (mutest was built with %s; rebuild or reinstall mutest with your active Go toolchain)", pkg.ImportPath, typeErr, runtime.Version())
+			}
 			return nil, fmt.Errorf("type check %s: %w", pkg.ImportPath, typeErr)
 		}
 		for _, file := range parsed[pkg.ImportPath] {
+			if ast.IsGenerated(file) {
+				continue
+			}
 			path := paths[file]
-			si := buildSkipInfo(fset, file, e.sourceCache[path])
+			src := e.sourceCache[path]
+			si := buildSkipInfo(fset, file, src)
 			for _, m := range e.mutators {
 				var pts []mutator.MutationPoint
 				if typed, ok := m.(interface {
@@ -167,6 +181,7 @@ func (e *Engine) DiscoverAllContext(ctx context.Context) ([]mutator.MutationPoin
 					pts[i].ImportPath = pkg.ImportPath
 					pts[i].MutatorName = m.Name()
 					if !si.shouldSkip(pts[i].Line) {
+						pts[i].SourceLine = extractSourceLine(fset, file, src, pts[i].Line)
 						points = append(points, pts[i])
 					}
 				}
@@ -191,7 +206,11 @@ func (e *Engine) typeImporter(ctx context.Context, fset *token.FileSet) (types.I
 	if hasImports {
 		// Resolve from the original patterns. Synthesized import paths from
 		// GOPATH relative imports cannot be passed back as package arguments.
-		args := append([]string{"list", "-deps", "-export", "-json"}, e.patterns...)
+		args := []string{"list", "-deps", "-export", "-json"}
+		if e.buildTags != "" {
+			args = append(args, "-tags="+e.buildTags)
+		}
+		args = append(args, e.patterns...)
 		out, err := process.Command(ctx, "go", args...).Output()
 		if err != nil {
 			return nil, goListError(err)
@@ -234,9 +253,23 @@ func goListError(err error) error {
 	return err
 }
 
+func isExportVersionSkew(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "unsupported version") ||
+		strings.Contains(msg, "newer version") ||
+		strings.Contains(msg, "export data")
+}
+
 func (e *Engine) resolveFiles() ([]string, error) { return e.resolveFilesContext(context.Background()) }
 func (e *Engine) resolveFilesContext(ctx context.Context) ([]string, error) {
-	args := append([]string{"list", "-json"}, e.patterns...)
+	args := []string{"list", "-json"}
+	if e.buildTags != "" {
+		args = append(args, "-tags="+e.buildTags)
+	}
+	args = append(args, e.patterns...)
 	out, err := process.Command(ctx, "go", args...).Output()
 	if err != nil {
 		return nil, goListError(err)
@@ -307,6 +340,7 @@ func buildSkipInfo(fset *token.FileSet, file *ast.File, src []byte) *skipInfo {
 
 	// Build line → block range map for block-scope skip.
 	blockRanges := buildBlockRanges(fset, file)
+	commentOnlyLines := buildCommentOnlyLines(fset, file, src)
 
 	// Line-level and block-level: all comments with mutest:skip
 	for _, cg := range file.Comments {
@@ -318,11 +352,16 @@ func buildSkipInfo(fset *token.FileSet, file *ast.File, src []byte) *skipInfo {
 			si.lines[line] = true
 
 			target := line
-			if isStandaloneComment(fset, c.Pos(), src) {
+			if commentOnlyLines[line] {
 				// Nothing precedes the comment on its own line, so the
 				// directive cannot mean "skip this line" (there is no code
-				// on it); apply it to the line that follows instead.
-				target = line + 1
+				// on it); apply it to the first non-comment line that
+				// immediately follows (skipping contiguous reason comments,
+				// but stopping at blank lines).
+				target = fset.PositionFor(c.End(), false).Line + 1
+				for commentOnlyLines[target] {
+					target++
+				}
 				si.lines[target] = true
 			}
 			// If the target line is the start of a block statement, skip the whole block.
@@ -354,6 +393,37 @@ func isStandaloneComment(fset *token.FileSet, pos token.Pos, src []byte) bool {
 	lineStart := tf.Offset(tf.LineStart(tf.PositionFor(pos, false).Line))
 	commentStart := tf.Offset(pos)
 	return len(bytes.TrimSpace(src[lineStart:commentStart])) == 0
+}
+
+// buildCommentOnlyLines returns the set of 1-based physical line numbers that
+// contain only comments (and whitespace), with no Go tokens before or after.
+func buildCommentOnlyLines(fset *token.FileSet, file *ast.File, src []byte) map[int]bool {
+	lines := make(map[int]bool)
+	tf := fset.File(file.Pos())
+	if tf == nil { //mutest:skip
+		return lines
+	}
+	for _, cg := range file.Comments {
+		for _, c := range cg.List {
+			if !isStandaloneComment(fset, c.Pos(), src) {
+				continue
+			}
+			startLine := fset.PositionFor(c.Pos(), false).Line
+			if strings.HasPrefix(c.Text, "//") {
+				lines[startLine] = true
+				continue
+			}
+			endLine := fset.PositionFor(c.End(), false).Line
+			endOffset := tf.Offset(c.End())
+			tail, _, _ := bytes.Cut(src[endOffset:], []byte{'\n'})
+			if len(bytes.TrimSpace(tail)) == 0 {
+				for l := startLine; l <= endLine; l++ {
+					lines[l] = true
+				}
+			}
+		}
+	}
+	return lines
 }
 
 // buildConstRanges returns the line range of every `const` declaration
@@ -389,7 +459,9 @@ func buildConstRanges(fset *token.FileSet, file *ast.File) []lineRange {
 }
 
 // buildBlockRanges walks the AST and returns a map from the starting line
-// of each block statement (if/for/switch/select) to its full line range.
+// of each block statement (if/for/switch/select) or function literal (closure)
+// to its full line range. When multiple blocks begin on the same line, the
+// widest enclosing range is retained.
 func buildBlockRanges(fset *token.FileSet, file *ast.File) map[int]lineRange {
 	ranges := make(map[int]lineRange)
 	ast.Inspect(file, func(n ast.Node) bool {
@@ -410,11 +482,17 @@ func buildBlockRanges(fset *token.FileSet, file *ast.File) map[int]lineRange {
 			start, end = n.Pos(), n.End()
 		case *ast.SelectStmt:
 			start, end = n.Pos(), n.End()
+		case *ast.FuncLit:
+			start, end = n.Pos(), n.End()
 		default:
 			return true
 		}
 		line := fset.PositionFor(start, false).Line
-		ranges[line] = lineRange{line, fset.PositionFor(end, false).Line}
+		endLine := fset.PositionFor(end, false).Line
+		// At endLine == prev.end, ranges[line] already holds {line, endLine}.
+		if prev, exists := ranges[line]; !exists || endLine > prev.end { //mutest:skip
+			ranges[line] = lineRange{line, endLine}
+		}
 		return true
 	})
 	return ranges
@@ -430,4 +508,14 @@ func (si *skipInfo) shouldSkip(line int) bool {
 		}
 	}
 	return false
+}
+
+func extractSourceLine(fset *token.FileSet, file *ast.File, src []byte, line int) string {
+	tf := fset.File(file.Pos())
+	if tf == nil || line < 1 || line > tf.LineCount() {
+		return ""
+	}
+	start := tf.Offset(tf.LineStart(line))
+	raw, _, _ := bytes.Cut(src[start:], []byte{'\n'})
+	return strings.TrimSuffix(string(raw), "\r")
 }

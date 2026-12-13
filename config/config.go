@@ -12,8 +12,11 @@ type Config struct {
 	Patterns           []string
 	Workers            int
 	Timeout            time.Duration
+	AutoTimeout        bool
 	Verbose            bool
 	Run                string
+	Tags               string
+	Short              bool
 	JSON               bool
 	DryRun             bool
 	Threshold          float64

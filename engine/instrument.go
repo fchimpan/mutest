@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/fchimpan/mutest/internal/process"
 	"github.com/fchimpan/mutest/mutator"
@@ -24,13 +25,15 @@ import (
 // InstrumentedPackage represents a package with all mutations embedded
 // in a single instrumented build.
 type InstrumentedPackage struct {
-	ImportPath  string
-	BinaryPath  string
-	Dir         string // absolute package source directory; used as the test binary's cwd
-	Mutations   []mutator.MutationPoint
-	NoTests     bool // true when the package has no test files (no binary is built)
-	TempDir     string
-	OverlayPath string
+	ImportPath       string
+	BinaryPath       string
+	Dir              string // absolute package source directory; used as the test binary's cwd
+	Mutations        []mutator.MutationPoint
+	NoTests          bool          // true when the package has no test files (no binary is built)
+	Reached          map[int]bool  // 1-based MutestIDs reached during VerifyBaseline; nil if not recorded
+	BaselineDuration time.Duration // wall-clock duration of VerifyBaseline for this package
+	TempDir          string
+	OverlayPath      string
 }
 
 // helperSpec describes a generated _mutest_cmp_N helper function.
@@ -138,7 +141,7 @@ func (e *Engine) instrumentPackage(importPath string, points []mutator.MutationP
 	if _, err := os.Stat(runtimeVirtualPath); err == nil {
 		return nil, fmt.Errorf("cannot instrument %s: a file named mutest_runtime.go already exists; please rename it", importPath)
 	}
-	runtimeSrc := generateRuntime(pkgName, allHelpers)
+	runtimeSrc := generateRuntime(pkgName, allHelpers, len(points))
 	runtimeTempPath := filepath.Join(tempDir, "mutest_runtime.go")
 	if err := os.WriteFile(runtimeTempPath, runtimeSrc, 0644); err != nil {
 		return nil, err
@@ -272,8 +275,10 @@ func instrumentFile(src []byte, filePath string, points []mutator.MutationPoint)
 			callExpr = fmt.Sprintf("((%s %s %s) != (_mutest_on(%d) && (%s == %s)))", lhs, pt.Original.String(), rhs, pt.MutestID, lhs, rhs)
 		} else {
 			// Ordered mutations are not negations (`>` vs `>=`), so they go
-			// through a generic helper instead.
-			callExpr = fmt.Sprintf("(_mutest_cmp_%d(%s, %s) != false)", pt.MutestID, lhs, rhs)
+			// through a generic helper instead. Compare against `(0 == 1)` rather
+			// than the predeclared identifier `false` so a local variable named
+			// `false` cannot shadow it, while still yielding an untyped bool.
+			callExpr = fmt.Sprintf("(_mutest_cmp_%d(%s, %s) != (0 == 1))", pt.MutestID, lhs, rhs)
 			helpers = append(helpers, helperSpec{ID: pt.MutestID, Original: pt.Original, Mutated: pt.Mutated})
 		}
 
@@ -366,33 +371,69 @@ func textWithInnerRepls(src []byte, start, end int, built map[[2]int]replacement
 }
 
 // generateRuntime generates the mutest_runtime.go file content.
-func generateRuntime(pkg string, helpers []helperSpec) []byte {
+func generateRuntime(pkg string, helpers []helperSpec, maxIDs ...int) []byte {
+	maxID := 0
+	if len(maxIDs) > 0 {
+		maxID = maxIDs[0]
+	}
+	for _, h := range helpers {
+		maxID = max(maxID, h.ID)
+	}
+
 	var b strings.Builder
 
 	b.WriteString("package " + pkg + "\n\n")
 
 	b.WriteString("import (\n")
-	b.WriteString("\t\"os\"\n")
-	b.WriteString("\t\"strconv\"\n")
-	b.WriteString("\t\"sync\"\n")
+	b.WriteString("\t_mutest_os \"os\"\n")
+	b.WriteString("\t_mutest_strconv \"strconv\"\n")
+	b.WriteString("\t_mutest_sync \"sync\"\n")
+	b.WriteString("\t_mutest_atomic \"sync/atomic\"\n")
 	b.WriteString(")\n\n")
 
 	// Use sync.Once to ensure _mutest_active is initialized before first use,
-	// regardless of init() execution order across files.
+	// regardless of init() execution order across files, and also run
+	// _mutest_init() in package init() so MUTEST_ID is latched before TestMain
+	// or any test can clear environment variables (e.g. os.Clearenv()).
 	b.WriteString("var (\n")
-	b.WriteString("\t_mutest_active int\n")
-	b.WriteString("\t_mutest_once   sync.Once\n")
+	b.WriteString("\t_mutest_active   int\n")
+	b.WriteString("\t_mutest_hit_file *_mutest_os.File\n")
+	fmt.Fprintf(&b, "\t_mutest_hits     [%d]_mutest_atomic.Bool\n", maxID+1)
+	b.WriteString("\t_mutest_once     _mutest_sync.Once\n")
 	b.WriteString(")\n\n")
+	b.WriteString("func init() {\n")
+	b.WriteString("\t_mutest_init()\n")
+	b.WriteString("}\n\n")
 	b.WriteString("func _mutest_init() {\n")
 	b.WriteString("\t_mutest_once.Do(func() {\n")
-	b.WriteString("\t\tif s := os.Getenv(\"MUTEST_ID\"); s != \"\" {\n")
-	b.WriteString("\t\t\t_mutest_active, _ = strconv.Atoi(s)\n")
+	b.WriteString("\t\tif s := _mutest_os.Getenv(\"MUTEST_ID\"); s != \"\" {\n")
+	b.WriteString("\t\t\t_mutest_active, _ = _mutest_strconv.Atoi(s)\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t\tif p := _mutest_os.Getenv(\"MUTEST_HIT_FILE\"); p != \"\" {\n")
+	b.WriteString("\t\t\tif f, err := _mutest_os.OpenFile(p, _mutest_os.O_WRONLY|_mutest_os.O_CREATE, 0600); err == nil {\n")
+	b.WriteString("\t\t\t\tvar hdr [1]byte = [1]byte{1}\n")
+	b.WriteString("\t\t\t\tif _, werr := f.WriteAt(hdr[:], 0); werr == nil {\n")
+	b.WriteString("\t\t\t\t\t_mutest_hit_file = f\n")
+	b.WriteString("\t\t\t\t} else {\n")
+	b.WriteString("\t\t\t\t\t_ = f.Close()\n")
+	b.WriteString("\t\t\t\t}\n")
+	b.WriteString("\t\t\t}\n")
 	b.WriteString("\t\t}\n")
 	b.WriteString("\t})\n")
 	b.WriteString("}\n\n")
 
+	b.WriteString("func _mutest_record_hit(id int) {\n")
+	b.WriteString("\tif _mutest_hit_file != nil && id > 0 && id < len(_mutest_hits) {\n")
+	b.WriteString("\t\tif !_mutest_hits[id].Load() && _mutest_hits[id].CompareAndSwap(false, true) {\n")
+	b.WriteString("\t\t\tvar b [1]byte = [1]byte{1}\n")
+	b.WriteString("\t\t\t_, _ = _mutest_hit_file.WriteAt(b[:], int64(id))\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t}\n")
+	b.WriteString("}\n\n")
+
 	b.WriteString("func _mutest_on(id int) bool {\n")
 	b.WriteString("\t_mutest_init()\n")
+	b.WriteString("\t_mutest_record_hit(id)\n")
 	b.WriteString("\treturn _mutest_active == id\n")
 	b.WriteString("}\n")
 
@@ -403,6 +444,7 @@ func generateRuntime(pkg string, helpers []helperSpec) []byte {
 		b.WriteString("\n")
 		fmt.Fprintf(&b, "func _mutest_cmp_%d[T _mutest_ordered](a, b T) bool {\n", h.ID)
 		b.WriteString("\t_mutest_init()\n")
+		fmt.Fprintf(&b, "\t_mutest_record_hit(%d)\n", h.ID)
 		fmt.Fprintf(&b, "\tif _mutest_active == %d {\n", h.ID)
 		fmt.Fprintf(&b, "\t\treturn a %s b\n", h.Mutated.String())
 		b.WriteString("\t}\n")
@@ -415,9 +457,27 @@ func generateRuntime(pkg string, helpers []helperSpec) []byte {
 
 // BuildTestBinary compiles the instrumented package into a test binary.
 func (e *Engine) BuildTestBinary(ctx context.Context, pkg *InstrumentedPackage) error {
+	return e.buildTestBinary(ctx, pkg, 1)
+}
+
+func (e *Engine) buildTestBinary(ctx context.Context, pkg *InstrumentedPackage, buildProcs int) error {
 	binPath := filepath.Join(pkg.TempDir, "pkg.test")
-	args := []string{"test", "-c", "-overlay=" + pkg.OverlayPath, "-vet=off", "-p=1", "-ldflags=-s -w", "-o", binPath, pkg.ImportPath}
+	target := pkg.ImportPath
+	var dir string
+	// In GO111MODULE=off ad-hoc directories outside GOPATH/src, `go list`
+	// synthesizes an "_/<abs-path>" ImportPath that `go test` rejects as a
+	// package argument; build "." from the package directory instead.
+	if strings.HasPrefix(target, "_/") && pkg.Dir != "" {
+		target = "."
+		dir = pkg.Dir
+	}
+	args := []string{"test", "-c"}
+	if e.buildTags != "" {
+		args = append(args, "-tags="+e.buildTags)
+	}
+	args = append(args, "-overlay="+pkg.OverlayPath, "-vet=off", fmt.Sprintf("-p=%d", max(1, buildProcs)), "-ldflags=-s -w", "-o", binPath, target)
 	cmd := process.Command(ctx, "go", args...)
+	cmd.Dir = dir
 	out, err := process.CombinedOutput(cmd, 64<<10)
 	if err != nil {
 		return fmt.Errorf("build %s: %w\n%s", pkg.ImportPath, err, out)
@@ -445,6 +505,7 @@ func (e *Engine) BuildTestBinaries(ctx context.Context, pkgs map[string]*Instrum
 	if workers < 1 {
 		return fmt.Errorf("build workers must be positive")
 	}
+	buildProcs := max(1, workers/max(1, len(pkgs)))
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	sem := make(chan struct{}, workers)
@@ -463,7 +524,7 @@ launch:
 		go func(p *InstrumentedPackage) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if err := e.BuildTestBinary(ctx, p); err != nil {
+			if err := e.buildTestBinary(ctx, p, buildProcs); err != nil {
 				mu.Lock()
 				if firstErr == nil {
 					firstErr = err

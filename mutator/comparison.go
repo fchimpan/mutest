@@ -2,6 +2,7 @@ package mutator
 
 import (
 	"go/ast"
+	"go/constant"
 	"go/token"
 	"go/types"
 )
@@ -33,7 +34,7 @@ func (m *ComparisonMutator) DiscoverTyped(fset *token.FileSet, file *ast.File, f
 			return true
 		}
 		if mutated, exists := swapTable[bin.Op]; exists {
-			if skip[bin] {
+			if skip[bin] || isUnequalConstantComparison(bin, info) {
 				nodeID++
 				return true
 			}
@@ -74,4 +75,20 @@ func (m *ComparisonMutator) Apply(file *ast.File, point MutationPoint) {
 		nodeID++
 		return true
 	})
+}
+
+// isUnequalConstantComparison reports whether bin is a compile-time constant
+// ordered comparison whose operands are unequal (e.g. `unsafe.Sizeof(p) > 4`
+// or `1<<100 > 0`). Swapping `>` <-> `>=` or `<` <-> `<=` only changes the
+// result at equality, so unequal constant operands always evaluate to the
+// exact same constant boolean and would produce an unkillable equivalent mutant.
+func isUnequalConstantComparison(bin *ast.BinaryExpr, info *types.Info) bool {
+	if info == nil || info.Types[bin].Value == nil {
+		return false
+	}
+	vx, vy := info.Types[bin.X].Value, info.Types[bin.Y].Value
+	if vx == nil || vy == nil || vx.Kind() == constant.Unknown || vy.Kind() == constant.Unknown {
+		return false
+	}
+	return constant.Compare(vx, token.NEQ, vy)
 }
