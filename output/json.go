@@ -3,6 +3,7 @@ package output
 import (
 	"encoding/json"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/fchimpan/mutest/mutator"
@@ -18,6 +19,7 @@ type JSONMutationPoint struct {
 	Original string `json:"original"`
 	Mutated  string `json:"mutated"`
 	Desc     string `json:"desc"`
+	Source   string `json:"source,omitempty"`
 }
 
 // JSONResult is the JSON wire format for a single mutant test result.
@@ -30,6 +32,7 @@ type JSONResult struct {
 	Original string `json:"original"`
 	Mutated  string `json:"mutated"`
 	Desc     string `json:"desc"`
+	Source   string `json:"source,omitempty"`
 	Duration string `json:"duration"`
 	TimedOut bool   `json:"timed_out,omitempty"`
 	Canceled bool   `json:"canceled,omitempty"`
@@ -70,6 +73,7 @@ func ToJSONResult(r runner.Result, rpc *RelPathCache) JSONResult {
 		Original: r.Point.Original.String(),
 		Mutated:  r.Point.Mutated.String(),
 		Desc:     r.Point.Desc,
+		Source:   strings.TrimSpace(r.Point.SourceLine),
 		Duration: r.Duration.Round(time.Millisecond).String(),
 		TimedOut: r.TimedOut,
 		Canceled: r.Canceled,
@@ -119,6 +123,7 @@ func DryRunJSON(w io.Writer, points []mutator.MutationPoint, rpc *RelPathCache) 
 			Original: p.Original.String(),
 			Mutated:  p.Mutated.String(),
 			Desc:     p.Desc,
+			Source:   strings.TrimSpace(p.SourceLine),
 		}
 	}
 	enc := NewJSONEncoder(w)

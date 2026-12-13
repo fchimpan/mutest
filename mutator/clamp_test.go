@@ -255,6 +255,21 @@ func TestClampSkipsVariableLenSliceAndMinMaxPatterns(t *testing.T) {
 			body: "func Cmp(a, b int) int { if a > b { return 1 }; return 0 }",
 			want: 1,
 		},
+		{
+			name: "interface return boxing int vs defined Score kept (different dynamic types)",
+			body: "type Score int; func NonNegAny(s Score) any { if s <= 0 { return 0 }; return s }",
+			want: 1,
+		},
+		{
+			name: "interface return boxing identical Score type skipped",
+			body: "type Score int; func MaxAny(a, b Score) any { if a > b { return a }; return b }",
+			want: 0,
+		},
+		{
+			name: "defined Score return with untyped constant skipped",
+			body: "type Score int; func Floor0(s Score) Score { if s < 0 { return 0 }; return s }",
+			want: 0,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			fs := token.NewFileSet()

@@ -180,6 +180,40 @@ func F(s string, err error) error {
 }`,
 			want: 1,
 		},
+		{
+			name: "naked return after mutating non-error named result kept (partial progress)",
+			src: `func F(step func() error) (n int, err error) {
+	n++
+	if err = step(); err != nil {
+		return
+	}
+	return n, nil
+}`,
+			want: 1,
+		},
+		{
+			name: "fmt.Errorf wrapping a different error argument kept",
+			src: `import "fmt"
+func F(err, sentinel error) error {
+	if err != nil {
+		return fmt.Errorf("got %v: %w", err, sentinel)
+	}
+	return nil
+}`,
+			want: 1,
+		},
+		{
+			name: "fmt.Errorf dereferencing pointer struct field kept",
+			src: `import "fmt"
+type Resp struct{ Code int }
+func F(resp *Resp, err error) error {
+	if err != nil {
+		return fmt.Errorf("status %d: %w", resp.Code, err)
+	}
+	return nil
+}`,
+			want: 1,
+		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			fs, f, info := typedFile(t, tt.src)

@@ -74,6 +74,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	timeout := fs.Duration("timeout", 30*time.Second, "per-mutant test timeout")
 	verbose := fs.Bool("v", false, "show test output for each mutant")
 	runFlag := fs.String("run", "", "regexp to pass to go test -run")
+	tagsFlag := fs.String("tags", "", "comma-separated build tags to pass to go list and go test")
+	shortFlag := fs.Bool("short", false, "pass -test.short to test binaries")
 	jsonOutput := fs.Bool("json", false, "emit results as JSON")
 	dryRun := fs.Bool("dry-run", false, "discover mutations without running tests")
 	threshold := fs.Float64("threshold", 0, "minimum kill rate percentage (0-100); exit 1 if below (0 = any survived mutant fails)")
@@ -116,6 +118,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		AutoTimeout:        !timeoutExplicit,
 		Verbose:            *verbose,
 		Run:                *runFlag,
+		Tags:               *tagsFlag,
+		Short:              *shortFlag,
 		JSON:               *jsonOutput,
 		DryRun:             *dryRun,
 		Threshold:          *threshold,
@@ -153,6 +157,7 @@ func run(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) (retE
 	eng := engine.New(cfg.Patterns, &mutator.ComparisonMutator{}, &mutator.EqualityMutator{
 		SkipErrPropagation: cfg.SkipErrPropagation,
 	})
+	eng.SetBuildTags(cfg.Tags)
 
 	points, err := eng.DiscoverAllContext(ctx)
 	if err != nil {
@@ -217,6 +222,7 @@ func run(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) (retE
 		Timeout:     cfg.Timeout,
 		AutoTimeout: cfg.AutoTimeout,
 		Run:         cfg.Run,
+		Short:       cfg.Short,
 	}
 
 	// Baseline (F4): tests must pass with no mutation active, otherwise every

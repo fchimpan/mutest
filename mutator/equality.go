@@ -88,22 +88,22 @@ func (m *EqualityMutator) Apply(file *ast.File, point MutationPoint) {
 // These are skipped by default because they generate noise in mutation testing.
 func buildErrPropagationSet(file *ast.File, info *types.Info) map[*ast.BinaryExpr]bool {
 	skip := make(map[*ast.BinaryExpr]bool)
-	var walk func(n ast.Node, fnType *ast.FuncType)
-	walk = func(n ast.Node, fnType *ast.FuncType) {
+	var walk func(n ast.Node, fnType *ast.FuncType, fnBody *ast.BlockStmt)
+	walk = func(n ast.Node, fnType *ast.FuncType, fnBody *ast.BlockStmt) {
 		if n == nil {
 			return
 		}
 		switch node := n.(type) {
 		case *ast.FuncDecl:
 			if node.Body != nil {
-				walk(node.Body, node.Type)
+				walk(node.Body, node.Type, node.Body)
 			}
 			return
 		case *ast.FuncLit:
-			walk(node.Body, node.Type)
+			walk(node.Body, node.Type, node.Body)
 			return
 		case *ast.IfStmt:
-			if bin := simpleErrPropagationBin(node, fnType, info); bin != nil {
+			if bin := simpleErrPropagationBin(node, fnType, fnBody, info); bin != nil {
 				skip[bin] = true
 			}
 		}
@@ -113,13 +113,13 @@ func buildErrPropagationSet(file *ast.File, info *types.Info) map[*ast.BinaryExp
 			}
 			switch child.(type) {
 			case *ast.FuncDecl, *ast.FuncLit, *ast.IfStmt:
-				walk(child, fnType)
+				walk(child, fnType, fnBody)
 				return false
 			}
 			return true
 		})
 	}
-	walk(file, nil)
+	walk(file, nil, nil)
 	return skip
 }
 
@@ -129,7 +129,7 @@ var errorIface = types.Universe.Lookup("error").Type().Underlying().(*types.Inte
 // simple error propagation: no else branch, and body contains a single ReturnStmt
 // propagating the checked error (directly, via fmt.Errorf+%w, or via a naked
 // return of a named error result) alongside zero/constant other return values.
-func simpleErrPropagationBin(ifStmt *ast.IfStmt, fnType *ast.FuncType, info *types.Info) *ast.BinaryExpr {
+func simpleErrPropagationBin(ifStmt *ast.IfStmt, fnType *ast.FuncType, fnBody *ast.BlockStmt, info *types.Info) *ast.BinaryExpr {
 	if ifStmt.Else != nil || len(ifStmt.Body.List) != 1 {
 		return nil
 	}
@@ -146,7 +146,7 @@ func simpleErrPropagationBin(ifStmt *ast.IfStmt, fnType *ast.FuncType, info *typ
 		return nil
 	}
 	if len(ret.Results) == 0 {
-		if isNamedFuncResult(id, fnType, info) {
+		if isCleanNamedErrReturn(id, fnType, fnBody, info) {
 			return bin
 		}
 		return nil
@@ -203,19 +203,45 @@ func errNilIdent(bin *ast.BinaryExpr, info *types.Info) *ast.Ident {
 	return nil
 }
 
-func isNamedFuncResult(id *ast.Ident, fnType *ast.FuncType, info *types.Info) bool {
-	if info == nil || fnType == nil || fnType.Results == nil {
+func isCleanNamedErrReturn(id *ast.Ident, fnType *ast.FuncType, fnBody *ast.BlockStmt, info *types.Info) bool {
+	if info == nil || fnType == nil || fnType.Results == nil || fnBody == nil {
 		return false
 	}
 	target := info.ObjectOf(id)
+	matched := false
+	otherResults := make(map[types.Object]bool)
 	for _, field := range fnType.Results.List {
 		for _, name := range field.Names {
-			if info.Defs[name] == target {
-				return true
+			obj := info.Defs[name]
+			if obj == target {
+				matched = true
+			} else if obj != nil {
+				otherResults[obj] = true
 			}
 		}
 	}
-	return false
+	if !matched {
+		return false
+	}
+	if len(otherResults) == 0 {
+		return true
+	}
+	// If any non-error named result is referenced in the function body (e.g.
+	// `n++` partial write count, including later in an enclosing loop), a naked
+	// return propagates computed state rather than zero values and must remain
+	// a mutation target.
+	used := false
+	ast.Inspect(fnBody, func(n ast.Node) bool {
+		if used || n == nil {
+			return false
+		}
+		if ident, ok := n.(*ast.Ident); ok && otherResults[info.ObjectOf(ident)] {
+			used = true
+			return false
+		}
+		return true
+	})
+	return !used
 }
 
 func isZeroOrConstResult(expr ast.Expr, info *types.Info) bool {
@@ -255,7 +281,7 @@ func isFmtErrorfWrap(expr ast.Expr, same func(ast.Expr) bool, info *types.Info) 
 		return false
 	}
 	format, err := strconv.Unquote(lit.Value)
-	if err != nil || !strings.Contains(strings.ReplaceAll(format, "%%", ""), "%w") {
+	if err != nil || strings.Count(strings.ReplaceAll(format, "%%", ""), "%w") != 1 {
 		return false
 	}
 	wrapped := false
@@ -263,6 +289,11 @@ func isFmtErrorfWrap(expr ast.Expr, same func(ast.Expr) bool, info *types.Info) 
 		if same(arg) {
 			wrapped = true
 			continue
+		}
+		if info != nil {
+			if typ := info.TypeOf(arg); typ != nil && types.Implements(typ, errorIface) {
+				return false
+			}
 		}
 		if !isPureFormatArg(arg, info) {
 			return false
@@ -280,6 +311,20 @@ func isPureFormatArg(expr ast.Expr, info *types.Info) bool {
 	case *ast.BasicLit, *ast.Ident:
 		return true
 	case *ast.SelectorExpr:
+		if info != nil {
+			if id, ok := ast.Unparen(e.X).(*ast.Ident); ok {
+				if _, isPkg := info.ObjectOf(id).(*types.PkgName); isPkg {
+					return true
+				}
+			}
+			xt := info.TypeOf(e.X)
+			if xt == nil {
+				return false
+			}
+			if _, isStruct := xt.Underlying().(*types.Struct); !isStruct {
+				return false
+			}
+		}
 		return isPureFormatArg(e.X, info)
 	}
 	return false

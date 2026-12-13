@@ -590,6 +590,128 @@ func TestCountdown(t *testing.T) {
 	})
 }
 
+func TestPhase4_SurvivorReportIncludesSourceSnippetAndCaret(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.com/snippet\ngo 1.24.0\n",
+		"lib.go": `package snippet
+
+func IsAdult(age int) bool {
+	return age >= 18
+}
+`,
+		"lib_test.go": `package snippet
+
+import "testing"
+
+func TestIsAdult(t *testing.T) {
+	if !IsAdult(25) || IsAdult(10) {
+		t.Fatal("wrong")
+	}
+}
+`,
+	})
+	chdir(t, dir)
+
+	var textOut, diag bytes.Buffer
+	err := mutest.Run(context.Background(), []string{"-workers", "1", "./..."}, &textOut, &diag)
+	if !errors.Is(err, mutest.ErrTestsFailed) {
+		t.Fatalf("expected ErrTestsFailed, got %v", err)
+	}
+	gotText := textOut.String()
+	if !strings.Contains(gotText, "      return age >= 18\n                 ^^\n") {
+		t.Fatalf("expected aligned source snippet and caret in text report, got:\n%s", gotText)
+	}
+
+	var jsonOut bytes.Buffer
+	_ = mutest.Run(context.Background(), []string{"-json", "-workers", "1", "./..."}, &jsonOut, &diag)
+	var raw struct {
+		Results []map[string]any `json:"results"`
+	}
+	if err := json.Unmarshal(jsonOut.Bytes(), &raw); err != nil {
+		t.Fatal(err)
+	}
+	if len(raw.Results) != 1 || raw.Results[0]["source"] != "return age >= 18" {
+		t.Fatalf("expected trimmed source snippet in JSON result, got: %+v", raw.Results)
+	}
+}
+
+func TestPhase4_BuildTagsFlag(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod":     "module example.com/tagmod\ngo 1.24.0\n",
+		"default.go": "package tagmod\n",
+		"tagged.go": `//go:build integration
+
+package tagmod
+
+func IntegrationThreshold(n int) bool { return n > 10 }
+`,
+		"tagged_test.go": `//go:build integration
+
+package tagmod
+
+import "testing"
+
+func TestIntegrationThreshold(t *testing.T) {
+	if !IntegrationThreshold(11) || IntegrationThreshold(10) {
+		t.Fatal("boundary")
+	}
+}
+`,
+	})
+	chdir(t, dir)
+
+	var out, diag bytes.Buffer
+	if err := mutest.Run(context.Background(), []string{"-tags", "integration", "-json", "-workers", "1", "./..."}, &out, &diag); err != nil {
+		t.Fatalf("expected -tags integration run to succeed and kill mutant, got err=%v\nstdout=%s\nstderr=%s", err, out.String(), diag.String())
+	}
+	var s output.JSONSummary
+	if err := json.Unmarshal(out.Bytes(), &s); err != nil {
+		t.Fatal(err)
+	}
+	if s.Total != 1 || s.Killed != 1 {
+		t.Fatalf("expected total=1 killed=1 under -tags integration, got %+v", s)
+	}
+}
+
+func TestPhase4_ShortFlag(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.com/shortmod\ngo 1.24.0\n",
+		"lib.go": "package shortmod\n\nfunc Positive(n int) bool { return n > 0 }\n",
+		"lib_test.go": `package shortmod
+
+import "testing"
+
+func TestPositive(t *testing.T) {
+	if !Positive(1) || Positive(0) {
+		t.Fatal("boundary")
+	}
+}
+
+func TestSlowMustBeSkippedInShortMode(t *testing.T) {
+	if !testing.Short() {
+		t.Fatal("expected -test.short to be forwarded to baseline and mutant runs")
+	}
+}
+`,
+	})
+	chdir(t, dir)
+
+	var out, diag bytes.Buffer
+	if err := mutest.Run(context.Background(), []string{"-short", "-json", "-workers", "1", "./..."}, &out, &diag); err != nil {
+		t.Fatalf("expected -short run to pass baseline and kill mutant, got err=%v\nstdout=%s\nstderr=%s", err, out.String(), diag.String())
+	}
+	var s output.JSONSummary
+	if err := json.Unmarshal(out.Bytes(), &s); err != nil {
+		t.Fatal(err)
+	}
+	if s.Total != 1 || s.Killed != 1 {
+		t.Fatalf("expected total=1 killed=1 under -short, got %+v", s)
+	}
+}
+
 func writeFiles(t *testing.T, dir string, files map[string]string) {
 	t.Helper()
 	for name, content := range files {

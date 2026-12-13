@@ -15,6 +15,8 @@ type Config struct {
 	AutoTimeout        bool
 	Verbose            bool
 	Run                string
+	Tags               string
+	Short              bool
 	JSON               bool
 	DryRun             bool
 	Threshold          float64

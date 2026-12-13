@@ -75,9 +75,15 @@ func checkGoVersion(mod *goModule) error {
 type Engine struct {
 	mutators    []mutator.Mutator
 	patterns    []string          // package patterns (e.g. "./...", "./pkg/calc")
+	buildTags   string            // optional comma-separated build tags for go list / go test
 	sourceCache map[string][]byte // file path → source bytes
 	importPaths map[string]string // file path → import path
 	packages    []goPackage
+}
+
+// SetBuildTags configures build tags forwarded to `go list` and `go test -c`.
+func (e *Engine) SetBuildTags(tags string) {
+	e.buildTags = tags
 }
 
 // New creates an Engine for the given package patterns with the given mutators.
@@ -160,7 +166,8 @@ func (e *Engine) DiscoverAllContext(ctx context.Context) ([]mutator.MutationPoin
 				continue
 			}
 			path := paths[file]
-			si := buildSkipInfo(fset, file, e.sourceCache[path])
+			src := e.sourceCache[path]
+			si := buildSkipInfo(fset, file, src)
 			for _, m := range e.mutators {
 				var pts []mutator.MutationPoint
 				if typed, ok := m.(interface {
@@ -174,6 +181,7 @@ func (e *Engine) DiscoverAllContext(ctx context.Context) ([]mutator.MutationPoin
 					pts[i].ImportPath = pkg.ImportPath
 					pts[i].MutatorName = m.Name()
 					if !si.shouldSkip(pts[i].Line) {
+						pts[i].SourceLine = extractSourceLine(fset, file, src, pts[i].Line)
 						points = append(points, pts[i])
 					}
 				}
@@ -198,7 +206,11 @@ func (e *Engine) typeImporter(ctx context.Context, fset *token.FileSet) (types.I
 	if hasImports {
 		// Resolve from the original patterns. Synthesized import paths from
 		// GOPATH relative imports cannot be passed back as package arguments.
-		args := append([]string{"list", "-deps", "-export", "-json"}, e.patterns...)
+		args := []string{"list", "-deps", "-export", "-json"}
+		if e.buildTags != "" {
+			args = append(args, "-tags="+e.buildTags)
+		}
+		args = append(args, e.patterns...)
 		out, err := process.Command(ctx, "go", args...).Output()
 		if err != nil {
 			return nil, goListError(err)
@@ -253,7 +265,11 @@ func isExportVersionSkew(err error) bool {
 
 func (e *Engine) resolveFiles() ([]string, error) { return e.resolveFilesContext(context.Background()) }
 func (e *Engine) resolveFilesContext(ctx context.Context) ([]string, error) {
-	args := append([]string{"list", "-json"}, e.patterns...)
+	args := []string{"list", "-json"}
+	if e.buildTags != "" {
+		args = append(args, "-tags="+e.buildTags)
+	}
+	args = append(args, e.patterns...)
 	out, err := process.Command(ctx, "go", args...).Output()
 	if err != nil {
 		return nil, goListError(err)
@@ -495,4 +511,14 @@ func (si *skipInfo) shouldSkip(line int) bool {
 		}
 	}
 	return false
+}
+
+func extractSourceLine(fset *token.FileSet, file *ast.File, src []byte, line int) string {
+	tf := fset.File(file.Pos())
+	if tf == nil || line < 1 || line > tf.LineCount() {
+		return ""
+	}
+	start := tf.Offset(tf.LineStart(line))
+	raw, _, _ := bytes.Cut(src[start:], []byte{'\n'})
+	return strings.TrimSuffix(string(raw), "\r")
 }

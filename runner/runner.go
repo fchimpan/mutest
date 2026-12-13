@@ -46,6 +46,7 @@ type Config struct {
 	Timeout     time.Duration
 	AutoTimeout bool   // scale per-package timeout from VerifyBaseline duration, capped by Timeout
 	Run         string // -run regex passed to go test
+	Short       bool   // pass -test.short to test binaries
 }
 
 // ProgressFunc is called after each mutant is tested. It may be nil.
@@ -172,11 +173,14 @@ func effectiveTimeout(pkg *engine.InstrumentedPackage, cfg Config) time.Duration
 
 // testArgs returns the go test flags shared by baseline and fixed-timeout runs.
 func testArgs(cfg Config) []string {
-	return testArgsWithTimeout(cfg.Timeout, cfg.Run)
+	return testArgsWithTimeout(cfg.Timeout, cfg.Run, cfg.Short)
 }
 
-func testArgsWithTimeout(timeout time.Duration, run string) []string {
+func testArgsWithTimeout(timeout time.Duration, run string, short bool) []string {
 	args := []string{"-test.failfast", "-test.count=1", fmt.Sprintf("-test.timeout=%s", timeout+testTimeoutBackstop)}
+	if short {
+		args = append(args, "-test.short")
+	}
 	if run != "" {
 		args = append(args, "-test.run", run)
 	}
@@ -295,7 +299,7 @@ func testMutantRuntime(ctx context.Context, pkg *engine.InstrumentedPackage, pt 
 	testCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	cmd := process.Command(testCtx, pkg.BinaryPath, testArgsWithTimeout(timeout, cfg.Run)...)
+	cmd := process.Command(testCtx, pkg.BinaryPath, testArgsWithTimeout(timeout, cfg.Run, cfg.Short)...)
 	cmd.Dir = pkg.Dir
 	cmd.Env = append(os.Environ(), fmt.Sprintf("MUTEST_ID=%d", pt.MutestID), "MUTEST_HIT_FILE=")
 	output, err := process.CombinedOutput(cmd, 64<<10)

@@ -1,6 +1,9 @@
 package engine
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -788,3 +791,100 @@ func TestIsExportVersionSkew(t *testing.T) {
 type errString string
 
 func (e errString) Error() string { return string(e) }
+
+func TestExtractSourceLine(t *testing.T) {
+	fset := token.NewFileSet()
+	if got := extractSourceLine(fset, &ast.File{}, nil, 1); got != "" {
+		t.Fatalf("expected empty string for unregistered file, got %q", got)
+	}
+	src := []byte("package p\r\n\r\nfunc F(n int) bool { return n > 0 }")
+	file, err := parser.ParseFile(fset, "p.go", src, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := extractSourceLine(fset, file, src, 0); got != "" {
+		t.Errorf("line 0: got %q, want empty", got)
+	}
+	if got := extractSourceLine(fset, file, src, 4); got != "" {
+		t.Errorf("out-of-range line 4: got %q, want empty", got)
+	}
+	if got := extractSourceLine(fset, file, src, 1); got != "package p" {
+		t.Errorf("line 1 (CRLF): got %q, want %q", got, "package p")
+	}
+	if got := extractSourceLine(fset, file, src, 2); got != "" {
+		t.Errorf("line 2 (empty CRLF line): got %q, want empty", got)
+	}
+	if got := extractSourceLine(fset, file, src, 3); got != "func F(n int) bool { return n > 0 }" {
+		t.Errorf("line 3 (EOF without newline): got %q", got)
+	}
+}
+
+func TestDiscoverAndBuild_WithBuildTags(t *testing.T) {
+	tmpDir := t.TempDir()
+	for name, content := range map[string]string{
+		"go.mod": "module example.com/tags\n\ngo 1.24\n",
+		"base.go": "package tags\n",
+		"tagged.go": `//go:build special
+
+package tags
+
+import "fmt"
+
+func Check(n int) string {
+	if n > 0 {
+		return fmt.Sprint(n)
+	}
+	return "0"
+}
+`,
+		"tagged_test.go": `//go:build special
+
+package tags
+
+import "testing"
+
+func TestCheck(t *testing.T) {
+	if Check(1) != "1" || Check(0) != "0" {
+		t.Fatal("boundary")
+	}
+}
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(tmpDir, name), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	chdir(t, tmpDir)
+
+	engNoTag := New([]string{"./..."}, &mutator.ComparisonMutator{})
+	ptsNoTag, err := engNoTag.DiscoverAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ptsNoTag) != 0 {
+		t.Fatalf("expected 0 points without build tag, got %d", len(ptsNoTag))
+	}
+
+	engTagged := New([]string{"./..."}, &mutator.ComparisonMutator{})
+	engTagged.SetBuildTags("special")
+	ptsTagged, err := engTagged.DiscoverAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ptsTagged) != 1 || !strings.Contains(ptsTagged[0].SourceLine, "if n > 0") {
+		t.Fatalf("expected 1 tagged point with SourceLine, got %+v", ptsTagged)
+	}
+	pkgs, err := engTagged.InstrumentAll(ptsTagged)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { CleanupInstrumented(pkgs) })
+	for _, pkg := range pkgs {
+		if err := engTagged.BuildTestBinary(t.Context(), pkg); err != nil {
+			t.Fatalf("BuildTestBinary with -tags=special failed: %v", err)
+		}
+		if pkg.BinaryPath == "" {
+			t.Fatal("expected test binary to be built under -tags=special")
+		}
+	}
+}

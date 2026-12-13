@@ -6,6 +6,7 @@ import (
 	"io"
 	"math"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/fchimpan/mutest/mutator"
@@ -70,8 +71,41 @@ func PrintReport(w io.Writer, s *runner.Summary, rpc *RelPathCache) {
 		fmt.Fprintln(w, "Survived mutants (test gaps):")
 		for i, r := range survived {
 			fmt.Fprintf(w, "  %d. %s:%d:%d  %s\n", i+1, rpc.Get(r.Point.File), r.Point.Line, r.Point.Column, r.Point.Desc)
+			code, caret := FormatSourceSnippet(r.Point.SourceLine, r.Point.Column, len(r.Point.Original.String()))
+			if code != "" {
+				fmt.Fprintf(w, "      %s\n", code)
+				if caret != "" {
+					fmt.Fprintf(w, "      %s\n", caret)
+				}
+			}
 		}
 	}
+}
+
+// FormatSourceSnippet returns a leading-whitespace-trimmed code line (with
+// internal tabs expanded to 4 spaces) and an aligned caret line pointing at
+// 1-based byte column col. Returns ("", "") if rawLine has no visible code.
+func FormatSourceSnippet(rawLine string, col, opLen int) (string, string) {
+	trimmed := strings.TrimLeft(rawLine, " \t")
+	if trimmed == "" {
+		return "", ""
+	}
+	leadBytes := len(rawLine) - len(trimmed)
+	display := strings.ReplaceAll(trimmed, "\t", "    ")
+	byteIdx := col - 1 - leadBytes
+	if byteIdx < 0 || byteIdx >= len(trimmed) {
+		return display, ""
+	}
+	padCols := 0
+	for _, r := range trimmed[:byteIdx] {
+		if r == '\t' {
+			padCols += 4
+		} else {
+			padCols++
+		}
+	}
+	caret := strings.Repeat(" ", padCols) + strings.Repeat("^", max(1, opLen))
+	return display, caret
 }
 
 // DryRunText writes the discovered mutation points in human-readable form.

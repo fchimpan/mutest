@@ -378,6 +378,11 @@ func TestTestArgs(t *testing.T) {
 			cfg:  Config{Timeout: time.Minute, Run: "TestFoo"},
 			want: []string{"-test.failfast", "-test.count=1", "-test.timeout=1m5s", "-test.run", "TestFoo"},
 		},
+		{
+			name: "with short and run filter",
+			cfg:  Config{Timeout: 10 * time.Second, Short: true, Run: "TestQuick"},
+			want: []string{"-test.failfast", "-test.count=1", "-test.timeout=15s", "-test.short", "-test.run", "TestQuick"},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

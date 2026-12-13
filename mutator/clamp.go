@@ -23,12 +23,24 @@ func clampComparisons(file *ast.File, info *types.Info) map[*ast.BinaryExpr]bool
 	if info == nil {
 		return skip
 	}
-	ast.Inspect(file, func(n ast.Node) bool {
+	var walk func(n ast.Node, fnType *ast.FuncType)
+	walk = func(n ast.Node, fnType *ast.FuncType) {
+		if n == nil {
+			return
+		}
 		switch node := n.(type) {
+		case *ast.FuncDecl:
+			if node.Body != nil {
+				walk(node.Body, node.Type)
+			}
+			return
+		case *ast.FuncLit:
+			walk(node.Body, node.Type)
+			return
 		case *ast.IfStmt:
 			if bin := assignmentClampBin(node, info); bin != nil {
 				skip[bin] = true
-			} else if bin := ifElseMinMaxBin(node, info); bin != nil {
+			} else if bin := ifElseMinMaxBin(node, fnType, info); bin != nil {
 				skip[bin] = true
 			}
 		case *ast.BlockStmt:
@@ -41,13 +53,24 @@ func clampComparisons(file *ast.File, info *types.Info) map[*ast.BinaryExpr]bool
 				if !ok {
 					continue
 				}
-				if bin := minMaxReturnBin(ifStmt, nextRet, info); bin != nil {
+				if bin := minMaxReturnBin(ifStmt, nextRet, fnType, info); bin != nil {
 					skip[bin] = true
 				}
 			}
 		}
-		return true
-	})
+		ast.Inspect(n, func(child ast.Node) bool {
+			if child == nil || child == n {
+				return true
+			}
+			switch child.(type) {
+			case *ast.FuncDecl, *ast.FuncLit, *ast.IfStmt, *ast.BlockStmt:
+				walk(child, fnType)
+				return false
+			}
+			return true
+		})
+	}
+	walk(file, nil)
 	return skip
 }
 
@@ -138,7 +161,7 @@ func isSliceTruncationClamp(bin *ast.BinaryExpr, dest *types.Var, rhs ast.Expr, 
 	return false
 }
 
-func ifElseMinMaxBin(stmt *ast.IfStmt, info *types.Info) *ast.BinaryExpr {
+func ifElseMinMaxBin(stmt *ast.IfStmt, fnType *ast.FuncType, info *types.Info) *ast.BinaryExpr {
 	elseBlock, ok := stmt.Else.(*ast.BlockStmt)
 	if !ok || len(elseBlock.List) != 1 {
 		return nil
@@ -147,10 +170,10 @@ func ifElseMinMaxBin(stmt *ast.IfStmt, info *types.Info) *ast.BinaryExpr {
 	if !ok {
 		return nil
 	}
-	return minMaxReturnBin(stmt, elseRet, info)
+	return minMaxReturnBin(stmt, elseRet, fnType, info)
 }
 
-func minMaxReturnBin(stmt *ast.IfStmt, elseRet *ast.ReturnStmt, info *types.Info) *ast.BinaryExpr {
+func minMaxReturnBin(stmt *ast.IfStmt, elseRet *ast.ReturnStmt, fnType *ast.FuncType, info *types.Info) *ast.BinaryExpr {
 	if len(stmt.Body.List) != 1 {
 		return nil
 	}
@@ -166,6 +189,13 @@ func minMaxReturnBin(stmt *ast.IfStmt, elseRet *ast.ReturnStmt, info *types.Info
 		return nil
 	}
 	r1, r2 := thenRet.Results[0], elseRet.Results[0]
+	// When the enclosing function returns an interface (e.g. `any`), returning
+	// an untyped constant (`0` -> `int(0)`) vs a defined integer (`Score(0)`)
+	// boxes distinct dynamic types (`int(0) != Score(0)`).
+	if !isIntegerType(info.TypeOf(fnType.Results.List[0].Type)) &&
+		!types.Identical(types.Default(info.TypeOf(r1)), types.Default(info.TypeOf(r2))) {
+		return nil
+	}
 	if (samePureIntValue(bin.X, r1, info) && samePureIntValue(bin.Y, r2, info)) ||
 		(samePureIntValue(bin.X, r2, info) && samePureIntValue(bin.Y, r1, info)) {
 		return bin

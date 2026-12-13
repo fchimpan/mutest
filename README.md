@@ -198,6 +198,8 @@ Positional arguments are package patterns (default: `./...`), following the same
 | `-diff` | | Only mutate lines changed relative to this git ref (e.g., `origin/main`) |
 | `-dry-run` | `false` | Discover mutations without running tests |
 | `-run` | | Regexp to pass to `go test -run` |
+| `-tags` | | Comma-separated build tags to pass to `go list` and `go test` |
+| `-short` | `false` | Pass `-test.short` to test binaries |
 | `-workers` | `NumCPU` | Max concurrent package builds / test processes; mutants in one package run sequentially |
 | `-timeout` | `30s` | Per-mutant test timeout ceiling (auto-scaled per package from baseline duration unless explicitly set) |
 | `-threshold` | `0` | Minimum kill rate % (0-100); exit 1 if below. 0 = any survived fails |

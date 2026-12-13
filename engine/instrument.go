@@ -471,7 +471,11 @@ func (e *Engine) buildTestBinary(ctx context.Context, pkg *InstrumentedPackage, 
 		target = "."
 		dir = pkg.Dir
 	}
-	args := []string{"test", "-c", "-overlay=" + pkg.OverlayPath, "-vet=off", fmt.Sprintf("-p=%d", max(1, buildProcs)), "-ldflags=-s -w", "-o", binPath, target}
+	args := []string{"test", "-c"}
+	if e.buildTags != "" {
+		args = append(args, "-tags="+e.buildTags)
+	}
+	args = append(args, "-overlay="+pkg.OverlayPath, "-vet=off", fmt.Sprintf("-p=%d", max(1, buildProcs)), "-ldflags=-s -w", "-o", binPath, target)
 	cmd := process.Command(ctx, "go", args...)
 	cmd.Dir = dir
 	out, err := process.CombinedOutput(cmd, 64<<10)
