@@ -297,3 +297,31 @@ func TestReporterRetainsFirstWriteFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestCoverageText(t *testing.T) {
+	var buf bytes.Buffer
+	rep := NewReporter(config.Config{}, &buf, io.Discard, "/work")
+	rep.Coverage(&runner.CoverageSummary{})
+	if got := buf.String(); got != "Boundary coverage: n/a (0/0)\n" {
+		t.Fatal(got)
+	}
+	buf.Reset()
+	rep.Coverage(&runner.CoverageSummary{Total: 3, Covered: 1, Results: []runner.CoverageResult{
+		{Point: mutator.MutationPoint{File: "/work/a.go", Line: 1}, Boundary: &runner.Boundary{Status: "covered"}},
+		{Point: mutator.MutationPoint{File: "/work/a.go", Line: 2, Column: 3}, Boundary: &runner.Boundary{Status: "boundary_miss", Hint: "try 18"}},
+		{Point: mutator.MutationPoint{File: "/work/a.go", Line: 4, Column: 5}, Boundary: &runner.Boundary{Status: "uncovered"}},
+	}})
+	want := "a.go:2:3: boundary_miss: try 18\na.go:4:5: uncovered\nBoundary coverage: 33.3% (1/3)\n"
+	if got := buf.String(); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
+func TestCoverageJSONEmpty(t *testing.T) {
+	var buf bytes.Buffer
+	rep := NewReporter(config.Config{JSON: true}, &buf, io.Discard, "/work")
+	rep.Coverage(&runner.CoverageSummary{})
+	if got := buf.String(); !strings.Contains(got, `"boundary_coverage":null`) || !strings.Contains(got, `"results":[]`) {
+		t.Fatal(got)
+	}
+}

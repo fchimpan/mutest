@@ -142,3 +142,35 @@ func TestWriteJSONSummary_Canceled(t *testing.T) {
 		t.Errorf("expected canceled 2, got %d", js.Canceled)
 	}
 }
+
+func TestJSONResultBoundary(t *testing.T) {
+	rpc := NewRelPathCache("/work")
+	result := runner.Result{Boundary: &runner.Boundary{Status: "boundary_miss", Hint: "hint", LHS: "x", RHS: "y", Less: &runner.OperandPair{LHS: "1", RHS: "2"}}}
+	b, err := json.Marshal(ToJSONResult(result, rpc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	boundary, ok := decoded["boundary"].(map[string]any)
+	if !ok || boundary["status"] != "boundary_miss" || boundary["hint"] != "hint" {
+		t.Fatalf("boundary: %s", b)
+	}
+	less, ok := boundary["less"].(map[string]any)
+	if !ok || less["lhs"] != "1" || less["rhs"] != "2" {
+		t.Fatalf("sample: %s", b)
+	}
+	b, err = json.Marshal(ToJSONResult(runner.Result{}, rpc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded = nil
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := decoded["boundary"]; ok {
+		t.Fatalf("unexpected boundary: %s", b)
+	}
+}
