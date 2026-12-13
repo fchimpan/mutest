@@ -18,7 +18,7 @@ func putTestSlotStr(slot []byte, pos int, s string) {
 }
 
 func TestParseBaselineHits(t *testing.T) {
-	t.Run("empty_and_invalid_headers", func(t *testing.T) {
+	t.Run("empty_invalid_and_poisoned_headers", func(t *testing.T) {
 		for _, tc := range []struct {
 			name string
 			data []byte
@@ -27,15 +27,17 @@ func TestParseBaselineHits(t *testing.T) {
 			{"empty", []byte{}},
 			{"unknown_magic_0", []byte{0, 1, 1}},
 			{"unknown_magic_3", []byte{3, 'M', 'U', 'T', 0, 0, 0, 0}},
-			{"short_v2_header_7_bytes", []byte{2, 'M', 'U', 'T', 0, 0, 0}},
-			{"bad_v2_tag_M", []byte{2, 'X', 'U', 'T', 0, 0, 0, 0}},
-			{"bad_v2_tag_U", []byte{2, 'M', 'X', 'T', 0, 0, 0, 0}},
-			{"bad_v2_tag_T", []byte{2, 'M', 'U', 'X', 0, 0, 0, 0}},
+			{"short_v2_magic_3_bytes", []byte{2, 'M', 'U'}},
+			{"bad_v2_tag_M", []byte{2, 'X', 'U', 'T'}},
+			{"bad_v2_tag_U", []byte{2, 'M', 'X', 'T'}},
+			{"bad_v2_tag_T", []byte{2, 'M', 'U', 'X'}},
+			{"poisoned_5_byte_header", []byte{2, 'M', 'U', 'T', 1}},
+			{"poisoned_with_slots_present", []byte{2, 'M', 'U', 'T', 1, 0, 0, 0, 1, 1}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				reached, hits := ParseBaselineHits(tc.data)
 				if reached != nil || hits != nil {
-					t.Fatalf("expected (nil, nil), got (%v, %v)", reached, hits)
+					t.Fatalf("expected fail-safe (nil, nil), got (%v, %v)", reached, hits)
 				}
 			})
 		}
@@ -51,33 +53,46 @@ func TestParseBaselineHits(t *testing.T) {
 		}
 	})
 
-	t.Run("v2_exact_header_only_means_zero_reached", func(t *testing.T) {
-		reached, hits := ParseBaselineHits(makeV2Header())
-		if reached == nil || hits == nil {
-			t.Fatalf("v2 header must return non-nil empty maps, got (%v, %v)", reached, hits)
-		}
-		if len(reached) != 0 || len(hits) != 0 {
-			t.Fatalf("expected empty maps, got (%v, %v)", reached, hits)
+	t.Run("v2_minimal_4_byte_and_8_byte_headers_mean_zero_reached", func(t *testing.T) {
+		for _, hdr := range [][]byte{
+			{baselineMagicV2, 'M', 'U', 'T'},
+			{baselineMagicV2, 'M', 'U', 'T', 0},
+			makeV2Header(),
+		} {
+			reached, hits := ParseBaselineHits(hdr)
+			if reached == nil || hits == nil {
+				t.Fatalf("valid unpoisoned header (len=%d) must return non-nil empty maps, got (%v, %v)", len(hdr), reached, hits)
+			}
+			if len(reached) != 0 || len(hits) != 0 {
+				t.Fatalf("expected empty maps, got (%v, %v)", reached, hits)
+			}
 		}
 	})
 
-	t.Run("v2_slots_full_and_partial_trailing_one_byte", func(t *testing.T) {
-		buf := make([]byte, BaselineHeaderSize+2*BaselineSlotSize+1)
+	t.Run("v2_isolated_flag_bytes_and_partial_trailing_slot", func(t *testing.T) {
+		// 2 full slots + 2 trailing bytes for slot 3 (Reached=1, BoundaryHit=1).
+		buf := make([]byte, BaselineHeaderSize+2*BaselineSlotSize+2)
 		copy(buf, makeV2Header())
 
-		// Slot 1: full 128-byte record with all sample strings at exact max (28 bytes) and normal lengths.
+		// Slot 1: isolated flag bytes + sample strings starting at BaselineSampleOffset (8).
 		s1 := buf[BaselineHeaderSize : BaselineHeaderSize+BaselineSlotSize]
-		s1[0] = baselineFlagReached | baselineFlagLT | baselineFlagGT | baselineFlagVaryLHS | baselineFlagVaryRHS
+		s1[baselineSlotByteReached] = 1
+		s1[baselineSlotByteLT] = 1
+		s1[baselineSlotByteGT] = 1
+		s1[baselineSlotByteVaryLHS] = 1
+		s1[baselineSlotByteVaryRHS] = 1
 		maxStr := strings.Repeat("x", BaselineMaxSampleLen)
-		putTestSlotStr(s1, 1, maxStr)
-		putTestSlotStr(s1, 30, "18")
-		putTestSlotStr(s1, 59, "25")
-		putTestSlotStr(s1, 88, "30")
+		putTestSlotStr(s1, BaselineSampleOffset, maxStr)
+		putTestSlotStr(s1, BaselineSampleOffset+29, "18")
+		putTestSlotStr(s1, BaselineSampleOffset+58, "25")
+		putTestSlotStr(s1, BaselineSampleOffset+87, "30")
 
 		// Slot 2: zero flags (unreached, must be skipped).
 
-		// Slot 3: 1-byte trailing write from _mutest_set_flags (exact boundary off == len(data)-1).
-		buf[BaselineHeaderSize+2*BaselineSlotSize] = baselineFlagReached | baselineFlagBoundary
+		// Slot 3: trailing 2-byte write (Reached + BoundaryHit only, no sample payload).
+		s3Off := BaselineHeaderSize + 2*BaselineSlotSize
+		buf[s3Off+baselineSlotByteReached] = 1
+		buf[s3Off+baselineSlotByteBoundary] = 1
 
 		reached, hits := ParseBaselineHits(buf)
 		if !reached[1] || reached[2] || !reached[3] {
@@ -96,13 +111,26 @@ func TestParseBaselineHits(t *testing.T) {
 		}
 
 		h3, ok := hits[3]
-		if !ok || !h3.Reached || !h3.BoundaryHit || h3.LTA != "" || h3.LTB != "" {
-			t.Fatalf("unexpected trailing 1-byte slot 3: %+v", h3)
+		if !ok || !h3.Reached || !h3.BoundaryHit || h3.SawLT || h3.LTA != "" || h3.LTB != "" {
+			t.Fatalf("unexpected trailing 2-byte slot 3: %+v", h3)
 		}
 	})
 }
 
-func TestReadSlotStringBoundaries(t *testing.T) {
+func TestSlotFlagAndReadSlotStringBoundaries(t *testing.T) {
+	if slotFlag([]byte{1}, 1) {
+		t.Error("idx == len(slot) must be false")
+	}
+	if slotFlag([]byte{1}, 2) {
+		t.Error("idx > len(slot) must be false")
+	}
+	if slotFlag([]byte{0}, 0) {
+		t.Error("zero flag byte must be false")
+	}
+	if !slotFlag([]byte{1}, 0) {
+		t.Error("non-zero flag byte must be true")
+	}
+
 	// pos >= len(slot)
 	if got := readSlotString([]byte{1}, 1); got != "" {
 		t.Errorf("pos == len(slot): got %q, want empty", got)
@@ -157,5 +185,17 @@ func Check(age int) bool {
 	}
 	if points[0].LHSExpr != "age" || points[0].RHSExpr != "18" {
 		t.Fatalf("expected LHSExpr='age' RHSExpr='18', got LHS=%q RHS=%q", points[0].LHSExpr, points[0].RHSExpr)
+	}
+}
+
+func TestGenerateRuntimeForPackage_ScopingGuard(t *testing.T) {
+	unscoped := string(generateRuntime("repro", nil))
+	if !strings.Contains(unscoped, "func _mutest_pkg_ok(envKey string) bool {\n\t_ = envKey\n\treturn true\n}") {
+		t.Errorf("unscoped runtime should allow all packages, got:\n%s", unscoped)
+	}
+
+	scoped := string(generateRuntimeForPackage("repro", "example.com/scoped", nil, 1))
+	if !strings.Contains(scoped, `return v == "" || v == "example.com/scoped"`) {
+		t.Errorf("scoped runtime should pin importPath, got:\n%s", scoped)
 	}
 }

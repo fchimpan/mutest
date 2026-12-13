@@ -9,9 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	mutest "github.com/fchimpan/mutest/cmd/mutest"
+	"github.com/fchimpan/mutest/engine"
+	"github.com/fchimpan/mutest/mutator"
 	"github.com/fchimpan/mutest/output"
+	"github.com/fchimpan/mutest/runner"
 )
 
 func TestBoundaryDiagnostics_EndToEnd(t *testing.T) {
@@ -272,5 +276,305 @@ func TestFloatNegativeZeroKillsBoundary(t *testing.T) {
 		if r.Source == "return u >= 10" && (r.Reason != "boundary_miss" || !strings.Contains(r.Hint, "saw u = 5, 20")) {
 			t.Errorf("uint64 boundary_miss hint mismatch: %+v", r)
 		}
+	}
+}
+
+// TestZeroSubprocessShortcut_OracleEquivalenceAndHelperSubprocess proves that
+// the zero-subprocess baseline shortcut produces 100% identical Killed /
+// Survived / TimedOut outcomes as a full-subprocess oracle (where every mutant
+// spawns an isolated test binary), including when tests re-exec os.Args[0] via
+// the standard Go TestHelperProcess pattern.
+func TestZeroSubprocessShortcut_OracleEquivalenceAndHelperSubprocess(t *testing.T) {
+	dir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.com/oracle\ngo 1.21\n",
+		"lib.go": `package oracle
+
+func ParentBoundary(n int) bool {
+	return n >= 10
+}
+
+func ChildOnlyBoundary(code int) bool {
+	return code > 0
+}
+
+func BoundaryMissInt(age int) bool {
+	return age >= 18
+}
+
+func BoundaryMissNaN(x float64) bool {
+	return x < 1.0
+}
+
+func WeakOrdered(n int) bool {
+	return n <= 5
+}
+
+func WeakEq(s string) bool {
+	return s == "token"
+}
+
+func KilledEq(s string) bool {
+	return s != "forbidden"
+}
+
+func ConstBoundary() bool {
+	return 1<<100 <= 1<<100
+}
+
+func NestedSideBySide(a, b, c, d int) bool {
+	return (a > b) == (c < d)
+}
+
+func UnreachedOrder(n int) bool {
+	return n > 99
+}
+
+func UnreachedEq(n int) bool {
+	return n == 99
+}
+`,
+		"lib_test.go": `package oracle
+
+import (
+	"math"
+	"os"
+	"os/exec"
+	"testing"
+)
+
+func TestHelperProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_HELPER_PROCESS") != "1" {
+		return
+	}
+	// Call ParentBoundary with a < b (5 < 10): must NOT erase the parent
+	// process's BoundaryHit (10 == 10) in baseline.hits!
+	_ = ParentBoundary(5)
+	// Exercise ChildOnlyBoundary's exact boundary (0 == 0) ONLY in child!
+	if ChildOnlyBoundary(0) || !ChildOnlyBoundary(1) {
+		os.Exit(2)
+	}
+	os.Exit(0)
+}
+
+func TestSuite(t *testing.T) {
+	// 1. Parent exercises exact boundary 10 == 10 BEFORE spawning child os.Args[0].
+	if !ParentBoundary(10) || ParentBoundary(9) {
+		t.Fatal("ParentBoundary")
+	}
+
+	// 2. Spawn TestHelperProcess subprocess inheriting os.Environ() (MUTEST_HIT_FILE & MUTEST_ID).
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperProcess$")
+	cmd.Env = append(os.Environ(), "GO_WANT_HELPER_PROCESS=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("helper subprocess failed: %v\n%s", err, out)
+	}
+
+	// 3. Boundary misses (must survive in both shortcut mode and full oracle).
+	if !BoundaryMissInt(25) || BoundaryMissInt(12) {
+		t.Fatal("BoundaryMissInt")
+	}
+	if BoundaryMissNaN(math.NaN()) {
+		t.Fatal("BoundaryMissNaN")
+	}
+
+	// 4. Weak assertions (reached boundary / flipped equality, unasserted).
+	_ = WeakOrdered(5)
+	_ = WeakEq("token")
+
+	// 5. Killed equality, constant boundary, and nested comparisons.
+	if !KilledEq("ok") || KilledEq("forbidden") {
+		t.Fatal("KilledEq")
+	}
+	if !ConstBoundary() {
+		t.Fatal("ConstBoundary")
+	}
+	if !NestedSideBySide(5, 3, 1, 2) || NestedSideBySide(3, 3, 1, 2) || NestedSideBySide(5, 3, 2, 2) {
+		t.Fatal("NestedSideBySide")
+	}
+}
+`,
+	})
+	chdir(t, dir)
+
+	eng := engine.New([]string{"./..."}, &mutator.ComparisonMutator{}, &mutator.EqualityMutator{SkipErrPropagation: true})
+	points, err := eng.DiscoverAll()
+	if err != nil {
+		t.Fatalf("DiscoverAll: %v", err)
+	}
+	pkgs, err := eng.InstrumentAll(points)
+	if err != nil {
+		t.Fatalf("InstrumentAll: %v", err)
+	}
+	t.Cleanup(func() { engine.CleanupInstrumented(pkgs) })
+
+	if err := eng.BuildTestBinaries(context.Background(), pkgs, 1); err != nil {
+		t.Fatalf("BuildTestBinaries: %v", err)
+	}
+
+	runCfg := runner.Config{Workers: 1, Timeout: 15 * time.Second, AutoTimeout: true}
+	if err := runner.VerifyBaseline(context.Background(), pkgs, runCfg); err != nil {
+		t.Fatalf("VerifyBaseline: %v", err)
+	}
+
+	// Mode A: Fast zero-subprocess shortcut enabled.
+	fastSummary := runner.RunInstrumented(context.Background(), pkgs, runCfg, nil)
+
+	// Verify that zero-subprocess shortcut actually triggered for boundary_miss & uncovered,
+	// AND did NOT falsely skip ParentBoundary or ChildOnlyBoundary!
+	skippedCount := 0
+	for _, r := range fastSummary.Results {
+		if r.Reason == runner.ReasonBoundaryMiss || r.Reason == runner.ReasonUncovered {
+			skippedCount++
+			if r.Duration != 0 {
+				t.Errorf("expected 0s duration on skipped mutant %s (%s), got %s", r.Point.SourceLine, r.Reason, r.Duration)
+			}
+		}
+		if strings.Contains(r.Point.SourceLine, "n >= 10") && !r.Killed {
+			t.Errorf("DETECTION REGRESSION: ParentBoundary was wiped by child TestHelperProcess and survived!")
+		}
+		if strings.Contains(r.Point.SourceLine, "code > 0") && !r.Killed {
+			t.Errorf("DETECTION REGRESSION: ChildOnlyBoundary inside TestHelperProcess was not recorded and survived!")
+		}
+	}
+	if skippedCount != 4 {
+		t.Errorf("expected 4 mutants skipped with 0 subprocesses (2 boundary_miss + 2 uncovered), got %d", skippedCount)
+	}
+
+	// Mode B: Full-subprocess oracle (clear Reached & Baseline so EVERY mutant runs in a real subprocess).
+	for _, pkg := range pkgs {
+		pkg.Reached = nil
+		pkg.Baseline = nil
+	}
+	oracleSummary := runner.RunInstrumented(context.Background(), pkgs, runCfg, nil)
+
+	if len(fastSummary.Results) != len(oracleSummary.Results) {
+		t.Fatalf("result count mismatch: fast=%d oracle=%d", len(fastSummary.Results), len(oracleSummary.Results))
+	}
+	for i := range fastSummary.Results {
+		f := fastSummary.Results[i]
+		o := oracleSummary.Results[i]
+		if f.Killed != o.Killed || f.TimedOut != o.TimedOut || (f.Err != nil) != (o.Err != nil) {
+			t.Errorf("mutant #%d (%s | %s) diverged from full-subprocess oracle:\n  fast:   killed=%v timeout=%v err=%v reason=%s\n  oracle: killed=%v timeout=%v err=%v",
+				i+1, strings.TrimSpace(f.Point.SourceLine), f.Point.Desc,
+				f.Killed, f.TimedOut, f.Err, f.Reason,
+				o.Killed, o.TimedOut, o.Err)
+		}
+	}
+}
+
+// TestCrossPackageEnvironmentIsolation verifies that when package A's test
+// invokes an instrumented test binary of package B (inheriting os.Environ()),
+// MUTEST_PKG and MUTEST_HIT_PKG prevent package B from:
+//  1. Polluting package A's baseline.hits (which would hide uncovered mutants), or
+//  2. Activating package A's MUTEST_ID inside package B (which would fail B and
+//     cause a false-positive KILLED on a surviving mutant in package A).
+func TestCrossPackageEnvironmentIsolation(t *testing.T) {
+	dir := t.TempDir()
+	for _, sub := range []string{"parent", "child"} {
+		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFiles(t, dir, map[string]string{
+		"go.mod": "module example.com/iso\ngo 1.21\n",
+		"child/child.go": `package child
+
+// MutestID 1 in child: well-tested boundary that FAILS if MUTEST_ID=1 activates in child!
+func ChildStrict(n int) bool { return n > 0 }
+
+// MutestID 2 in child: executed by child's test, which must NOT mark parent's MutestID 2 as reached!
+func ChildSecond(n int) bool { return n >= 5 }
+`,
+		"child/child_test.go": `package child
+
+import "testing"
+
+func TestChild(t *testing.T) {
+	if !ChildStrict(1) || ChildStrict(0) {
+		t.Fatal("ChildStrict failed")
+	}
+	if !ChildSecond(5) || ChildSecond(4) {
+		t.Fatal("ChildSecond failed")
+	}
+}
+`,
+		"parent/parent.go": `package parent
+
+// MutestID 1 in parent: weak assertion (survives unless child falsely fails under inherited MUTEST_ID=1!).
+func ParentWeak(s string) bool { return s == "noop" }
+
+// MutestID 2 in parent: dead unreached function (must stay uncovered even though child reaches its own MutestID 2!).
+func ParentDead(n int) bool { return n > 100 }
+`,
+		"parent/parent_test.go": `package parent
+
+import (
+	"os"
+	"os/exec"
+	"testing"
+)
+
+func TestParentInvokesChildBinary(t *testing.T) {
+	_ = ParentWeak("noop")
+	childBin := os.Getenv("TEST_CHILD_INSTRUMENTED_BIN")
+	if childBin == "" {
+		t.Fatal("missing TEST_CHILD_INSTRUMENTED_BIN")
+	}
+	cmd := exec.Command(childBin)
+	cmd.Env = os.Environ() // inherits parent's MUTEST_ID / MUTEST_HIT_FILE!
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("child binary failed (false positive leak!): %v\n%s", err, out)
+	}
+}
+`,
+	})
+	chdir(t, dir)
+
+	eng := engine.New([]string{"./..."}, &mutator.ComparisonMutator{}, &mutator.EqualityMutator{SkipErrPropagation: true})
+	points, err := eng.DiscoverAll()
+	if err != nil {
+		t.Fatalf("DiscoverAll: %v", err)
+	}
+	pkgs, err := eng.InstrumentAll(points)
+	if err != nil {
+		t.Fatalf("InstrumentAll: %v", err)
+	}
+	t.Cleanup(func() { engine.CleanupInstrumented(pkgs) })
+
+	if err := eng.BuildTestBinaries(context.Background(), pkgs, 2); err != nil {
+		t.Fatalf("BuildTestBinaries: %v", err)
+	}
+
+	childPkg := pkgs["example.com/iso/child"]
+	parentPkg := pkgs["example.com/iso/parent"]
+	if childPkg == nil || parentPkg == nil {
+		t.Fatalf("missing packages: %+v", pkgs)
+	}
+	t.Setenv("TEST_CHILD_INSTRUMENTED_BIN", childPkg.BinaryPath)
+
+	onlyParent := map[string]*engine.InstrumentedPackage{parentPkg.ImportPath: parentPkg}
+	runCfg := runner.Config{Workers: 1, Timeout: 15 * time.Second, AutoTimeout: true}
+	if err := runner.VerifyBaseline(context.Background(), onlyParent, runCfg); err != nil {
+		t.Fatalf("VerifyBaseline on parent: %v", err)
+	}
+
+	summary := runner.RunInstrumented(context.Background(), onlyParent, runCfg, nil)
+	if summary.Total != 2 || summary.Killed != 0 || summary.Survived != 2 {
+		t.Fatalf("expected parent total=2 killed=0 survived=2 (zero false positives from child!), got %+v", summary)
+	}
+	byFunc := make(map[string]runner.Result)
+	for _, r := range summary.Results {
+		if strings.Contains(r.Point.SourceLine, "ParentWeak") {
+			byFunc["ParentWeak"] = r
+		} else if strings.Contains(r.Point.SourceLine, "ParentDead") {
+			byFunc["ParentDead"] = r
+		}
+	}
+	if r := byFunc["ParentWeak"]; r.Reason != runner.ReasonWeakAssertion {
+		t.Errorf("ParentWeak expected ReasonWeakAssertion (survived without false KILLED), got %+v", r)
+	}
+	if r := byFunc["ParentDead"]; r.Reason != runner.ReasonUncovered || r.Duration != 0 {
+		t.Errorf("ParentDead expected ReasonUncovered in 0s (not polluted by child's baseline hits), got %+v", r)
 	}
 }

@@ -236,7 +236,7 @@ launch:
 			// Neutralize any MUTEST_ID inherited from the caller's environment:
 			// ID 0 activates no mutation (helper IDs are 1-based), and os/exec
 			// keeps the last duplicate key, so this append always wins.
-			cmd.Env = append(os.Environ(), "MUTEST_ID=0", "MUTEST_HIT_FILE="+hitPath)
+			cmd.Env = append(os.Environ(), "MUTEST_ID=0", "MUTEST_PKG="+p.ImportPath, "MUTEST_HIT_FILE="+hitPath, "MUTEST_HIT_PKG="+p.ImportPath)
 			output, err := process.CombinedOutput(cmd, 64<<10)
 			if err != nil {
 				mu.Lock()
@@ -251,6 +251,7 @@ launch:
 				if hitData, rerr := os.ReadFile(hitPath); rerr == nil {
 					p.Reached, p.Baseline = engine.ParseBaselineHits(hitData)
 				}
+				_ = os.Remove(hitPath)
 			}
 		}(pkg)
 	}
@@ -319,7 +320,7 @@ func testMutantRuntime(ctx context.Context, pkg *engine.InstrumentedPackage, pt 
 
 	cmd := process.Command(testCtx, pkg.BinaryPath, testArgsWithTimeout(timeout, cfg.Run, cfg.Short)...)
 	cmd.Dir = pkg.Dir
-	cmd.Env = append(os.Environ(), fmt.Sprintf("MUTEST_ID=%d", pt.MutestID), "MUTEST_HIT_FILE=")
+	cmd.Env = append(os.Environ(), fmt.Sprintf("MUTEST_ID=%d", pt.MutestID), "MUTEST_PKG="+pkg.ImportPath, "MUTEST_HIT_FILE=", "MUTEST_HIT_PKG=")
 	output, err := process.CombinedOutput(cmd, 64<<10)
 
 	// Order matters: a canceled run and a timed-out run both kill the process
