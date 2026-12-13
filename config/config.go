@@ -19,6 +19,8 @@ type Config struct {
 	Short              bool
 	JSON               bool
 	DryRun             bool
+	Cover              bool
+	ThresholdExplicit  bool
 	Threshold          float64
 	SkipErrPropagation bool
 	Diff               string
@@ -26,6 +28,12 @@ type Config struct {
 
 // Validate returns an error if any field has an invalid value.
 func Validate(c Config) error {
+	if c.Cover && c.DryRun {
+		return fmt.Errorf("-cover cannot be combined with -dry-run")
+	}
+	if c.Cover && (c.ThresholdExplicit || c.Threshold != 0) {
+		return fmt.Errorf("-cover cannot be combined with -threshold")
+	}
 	if c.Workers <= 0 {
 		return fmt.Errorf("-workers must be > 0, got %d", c.Workers)
 	}

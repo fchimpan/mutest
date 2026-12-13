@@ -24,21 +24,22 @@ type JSONMutationPoint struct {
 
 // JSONResult is the JSON wire format for a single mutant test result.
 type JSONResult struct {
-	Status   string `json:"status"`
-	Reason   string `json:"reason,omitempty"`
-	Hint     string `json:"hint,omitempty"`
-	File     string `json:"file"`
-	Package  string `json:"package"`
-	Line     int    `json:"line"`
-	Column   int    `json:"column"`
-	Original string `json:"original"`
-	Mutated  string `json:"mutated"`
-	Desc     string `json:"desc"`
-	Source   string `json:"source,omitempty"`
-	Duration string `json:"duration"`
-	TimedOut bool   `json:"timed_out,omitempty"`
-	Canceled bool   `json:"canceled,omitempty"`
-	Error    string `json:"error,omitempty"`
+	Status   string           `json:"status"`
+	Reason   string           `json:"reason,omitempty"`
+	Hint     string           `json:"hint,omitempty"`
+	File     string           `json:"file"`
+	Package  string           `json:"package"`
+	Line     int              `json:"line"`
+	Column   int              `json:"column"`
+	Original string           `json:"original"`
+	Mutated  string           `json:"mutated"`
+	Desc     string           `json:"desc"`
+	Source   string           `json:"source,omitempty"`
+	Duration string           `json:"duration"`
+	TimedOut bool             `json:"timed_out,omitempty"`
+	Canceled bool             `json:"canceled,omitempty"`
+	Error    string           `json:"error,omitempty"`
+	Boundary *runner.Boundary `json:"boundary,omitempty"`
 }
 
 // JSONSummary is the JSON wire format for the aggregate run summary.
@@ -67,6 +68,7 @@ func ToJSONResult(r runner.Result, rpc *RelPathCache) JSONResult {
 		status = "killed"
 	}
 	jr := JSONResult{
+		Boundary: r.Boundary,
 		Status:   status,
 		File:     rpc.Get(r.Point.File),
 		Package:  r.Point.Package,

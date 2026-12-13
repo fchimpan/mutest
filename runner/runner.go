@@ -28,6 +28,7 @@ type Result struct {
 	Err      error
 	Reason   SurvivorReason // why the mutant survived (empty when killed, timed out, canceled, or errored)
 	Hint     string         // actionable hint explaining how to kill a surviving mutant
+	Boundary *Boundary      // baseline coverage of the equality boundary, when available
 }
 
 // Summary aggregates all results.
@@ -69,17 +70,19 @@ func RunInstrumented(ctx context.Context, pkgs map[string]*engine.InstrumentedPa
 	}
 	sort.Strings(keys)
 	var jobs []job
-	var allPoints []mutator.MutationPoint
+	total := 0
 	for _, key := range keys {
 		p := pkgs[key]
-		jobs = append(jobs, job{p, len(allPoints)})
-		allPoints = append(allPoints, p.Mutations...)
+		jobs = append(jobs, job{p, total})
+		total += len(p.Mutations)
 	}
 	start := time.Now()
-	results := make([]Result, len(allPoints))
-	reported := make([]bool, len(allPoints))
-	for i, pt := range allPoints {
-		results[i] = Result{Point: pt, Canceled: true}
+	results := make([]Result, total)
+	reported := make([]bool, total)
+	for _, j := range jobs {
+		for i, pt := range j.pkg.Mutations {
+			results[j.offset+i] = Result{Point: pt, Canceled: true, Boundary: BoundaryFor(j.pkg, pt)}
+		}
 	}
 	sem := make(chan struct{}, max(1, cfg.Workers))
 	var mu sync.Mutex
@@ -90,7 +93,7 @@ func RunInstrumented(ctx context.Context, pkgs map[string]*engine.InstrumentedPa
 		reported[idx] = true
 		done++
 		if progress != nil {
-			progress(r, done, len(allPoints))
+			progress(r, done, total)
 		}
 	}
 	var wg sync.WaitGroup
@@ -105,12 +108,12 @@ launch:
 		go func() {
 			defer wg.Done()
 			defer func() { <-sem }()
-			for i, pt := range j.pkg.Mutations {
+			for i := range j.pkg.Mutations {
 				if ctx.Err() != nil {
 					return
 				}
 				idx := j.offset + i
-				r := testMutantRuntime(ctx, j.pkg, pt, cfg)
+				r := testMutantRuntime(ctx, j.pkg, results[idx], cfg)
 				results[idx] = r
 				report(idx, r)
 			}
@@ -125,7 +128,7 @@ launch:
 	}
 
 	summary := &Summary{
-		Total:    len(allPoints),
+		Total:    total,
 		Duration: time.Since(start),
 		Results:  results,
 	}
@@ -273,43 +276,37 @@ func trimBaselineOutput(out []byte) string {
 	return s
 }
 
-func testMutantRuntime(ctx context.Context, pkg *engine.InstrumentedPackage, pt mutator.MutationPoint, cfg Config) Result {
+func testMutantRuntime(ctx context.Context, pkg *engine.InstrumentedPackage, r Result, cfg Config) Result {
+	pt := r.Point
 	// A package with no test files has no binary to run; its mutants survive
 	// (no tests is the largest possible test gap).
 	if ctx.Err() != nil {
-		return Result{Point: pt, Canceled: true}
+		r.Canceled = true
+		return r
 	}
+	r.Canceled = false
 	if pkg.NoTests {
-		return Result{
-			Point:  pt,
-			Output: "package has no test files",
-			Reason: ReasonNoTests,
-			Hint:   "package has no test files",
-		}
+		r.Output = "package has no test files"
+		r.Reason = ReasonNoTests
+		r.Hint = r.Output
+		return r
 	}
 	if pkg.Reached != nil && !pkg.Reached[pt.MutestID] {
-		return Result{
-			Point:  pt,
-			Output: "mutant not reached during baseline",
-			Reason: ReasonUncovered,
-			Hint:   "no test executed this comparison",
-		}
+		r.Output = "mutant not reached during baseline"
+		r.Reason = ReasonUncovered
+		r.Hint = "no test executed this comparison"
+		return r
 	}
 	// Mathematical shortcut for ordered comparisons (`>` <-> `>=`, `<` <-> `<=`):
 	// across every Go ordered type (including IEEE-754 NaN and ±0.0), original and
 	// mutated expressions differ ONLY when `a == b`. If baseline never exercised
 	// `a == b`, the mutant is guaranteed to evaluate identically on every call and
 	// survive without spawning a test process.
-	if isOrderedToken(pt.Original) && pkg.Baseline != nil {
-		if hit, ok := pkg.Baseline[pt.MutestID]; ok && hit.Reached && !hit.BoundaryHit {
-			hint := formatBoundaryMissHint(pt, hit)
-			return Result{
-				Point:  pt,
-				Output: "boundary a == b not reached during baseline",
-				Reason: ReasonBoundaryMiss,
-				Hint:   hint,
-			}
-		}
+	if b := r.Boundary; b != nil && b.Status == string(ReasonBoundaryMiss) {
+		r.Output = "boundary a == b not reached during baseline"
+		r.Reason = ReasonBoundaryMiss
+		r.Hint = b.Hint
+		return r
 	}
 
 	start := time.Now()
@@ -329,13 +326,10 @@ func testMutantRuntime(ctx context.Context, pkg *engine.InstrumentedPackage, pt 
 	canceled := ctx.Err() != nil // parent (e.g. SIGINT) cancellation, not the per-mutant timeout
 	timedOut := !canceled && errors.Is(testCtx.Err(), context.DeadlineExceeded)
 
-	r := Result{
-		Point:    pt,
-		Duration: time.Since(start),
-		Output:   string(output),
-		TimedOut: timedOut,
-		Canceled: canceled,
-	}
+	r.Duration = time.Since(start)
+	r.Output = string(output)
+	r.TimedOut = timedOut
+	r.Canceled = canceled
 	var exitErr *exec.ExitError
 	switch {
 	case canceled:

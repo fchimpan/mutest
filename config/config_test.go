@@ -40,3 +40,9 @@ func TestThresholdBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestCoverWithThreshold(t *testing.T) {
+	if err := Validate(Config{Workers: 1, Timeout: 1, Cover: true, Threshold: 80}); err == nil {
+		t.Fatal("accepted a kill threshold in coverage mode")
+	}
+}
