@@ -26,6 +26,8 @@ type Result struct {
 	TimedOut bool
 	Canceled bool
 	Err      error
+	Reason   SurvivorReason // why the mutant survived (empty when killed, timed out, canceled, or errored)
+	Hint     string         // actionable hint explaining how to kill a surviving mutant
 }
 
 // Summary aggregates all results.
@@ -187,20 +189,10 @@ func testArgsWithTimeout(timeout time.Duration, run string, short bool) []string
 	return args
 }
 
-// parseHitBitmap decodes a baseline hit file written by mutest_runtime.go.
-// Byte 0 is a header sentinel (1 = instrumented runtime initialized); bytes
-// 1..N are non-zero for each MutestID reached during the baseline run. Returns
-// nil when the sentinel is absent (e.g. non-instrumented stub binaries).
+// parseHitBitmap decodes reachability from a baseline hit file (v1 or v2).
+// Returns nil when no valid sentinel header is present (e.g. non-instrumented stub binaries).
 func parseHitBitmap(data []byte) map[int]bool {
-	if len(data) == 0 || data[0] != 1 {
-		return nil
-	}
-	reached := make(map[int]bool)
-	for id := 1; id < len(data); id++ {
-		if data[id] != 0 {
-			reached[id] = true
-		}
-	}
+	reached, _ := engine.ParseBaselineHits(data)
 	return reached
 }
 
@@ -244,7 +236,7 @@ launch:
 			// Neutralize any MUTEST_ID inherited from the caller's environment:
 			// ID 0 activates no mutation (helper IDs are 1-based), and os/exec
 			// keeps the last duplicate key, so this append always wins.
-			cmd.Env = append(os.Environ(), "MUTEST_ID=0", "MUTEST_HIT_FILE="+hitPath)
+			cmd.Env = append(os.Environ(), "MUTEST_ID=0", "MUTEST_PKG="+p.ImportPath, "MUTEST_HIT_FILE="+hitPath, "MUTEST_HIT_PKG="+p.ImportPath)
 			output, err := process.CombinedOutput(cmd, 64<<10)
 			if err != nil {
 				mu.Lock()
@@ -257,8 +249,9 @@ launch:
 			p.BaselineDuration = time.Since(baseStart)
 			if hitPath != "" {
 				if hitData, rerr := os.ReadFile(hitPath); rerr == nil {
-					p.Reached = parseHitBitmap(hitData)
+					p.Reached, p.Baseline = engine.ParseBaselineHits(hitData)
 				}
+				_ = os.Remove(hitPath)
 			}
 		}(pkg)
 	}
@@ -287,10 +280,36 @@ func testMutantRuntime(ctx context.Context, pkg *engine.InstrumentedPackage, pt 
 		return Result{Point: pt, Canceled: true}
 	}
 	if pkg.NoTests {
-		return Result{Point: pt, Output: "package has no test files"}
+		return Result{
+			Point:  pt,
+			Output: "package has no test files",
+			Reason: ReasonNoTests,
+			Hint:   "package has no test files",
+		}
 	}
 	if pkg.Reached != nil && !pkg.Reached[pt.MutestID] {
-		return Result{Point: pt, Output: "mutant not reached during baseline"}
+		return Result{
+			Point:  pt,
+			Output: "mutant not reached during baseline",
+			Reason: ReasonUncovered,
+			Hint:   "no test executed this comparison",
+		}
+	}
+	// Mathematical shortcut for ordered comparisons (`>` <-> `>=`, `<` <-> `<=`):
+	// across every Go ordered type (including IEEE-754 NaN and ±0.0), original and
+	// mutated expressions differ ONLY when `a == b`. If baseline never exercised
+	// `a == b`, the mutant is guaranteed to evaluate identically on every call and
+	// survive without spawning a test process.
+	if isOrderedToken(pt.Original) && pkg.Baseline != nil {
+		if hit, ok := pkg.Baseline[pt.MutestID]; ok && hit.Reached && !hit.BoundaryHit {
+			hint := formatBoundaryMissHint(pt, hit)
+			return Result{
+				Point:  pt,
+				Output: "boundary a == b not reached during baseline",
+				Reason: ReasonBoundaryMiss,
+				Hint:   hint,
+			}
+		}
 	}
 
 	start := time.Now()
@@ -301,7 +320,7 @@ func testMutantRuntime(ctx context.Context, pkg *engine.InstrumentedPackage, pt 
 
 	cmd := process.Command(testCtx, pkg.BinaryPath, testArgsWithTimeout(timeout, cfg.Run, cfg.Short)...)
 	cmd.Dir = pkg.Dir
-	cmd.Env = append(os.Environ(), fmt.Sprintf("MUTEST_ID=%d", pt.MutestID), "MUTEST_HIT_FILE=")
+	cmd.Env = append(os.Environ(), fmt.Sprintf("MUTEST_ID=%d", pt.MutestID), "MUTEST_PKG="+pkg.ImportPath, "MUTEST_HIT_FILE=", "MUTEST_HIT_PKG=")
 	output, err := process.CombinedOutput(cmd, 64<<10)
 
 	// Order matters: a canceled run and a timed-out run both kill the process
@@ -325,6 +344,10 @@ func testMutantRuntime(ctx context.Context, pkg *engine.InstrumentedPackage, pt 
 		// Timed out: counted as detected upstream, but not KILLED here.
 	case err == nil:
 		// Tests passed with the mutation active: mutant survived.
+		if pkg.Baseline != nil {
+			r.Reason = ReasonWeakAssertion
+			r.Hint = formatWeakAssertionHint(pt)
+		}
 	case errors.As(err, &exitErr):
 		if !exitErr.ProcessState.Exited() {
 			r.Err = err

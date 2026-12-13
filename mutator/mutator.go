@@ -20,6 +20,8 @@ type MutationPoint struct {
 	Constant    bool        // comparison has a compile-time constant value
 	MutestID    int         // runtime mutation ID (1-based, per-package), assigned during instrumentation
 	SourceLine  string      // raw physical source line containing the comparison
+	LHSExpr     string      // original source expression of the left-hand operand
+	RHSExpr     string      // original source expression of the right-hand operand
 }
 
 // Mutator discovers mutation opportunities and applies them to AST nodes.

@@ -1,0 +1,251 @@
+package runner
+
+import (
+	"context"
+	"go/token"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/fchimpan/mutest/engine"
+	"github.com/fchimpan/mutest/mutator"
+)
+
+func TestCleanOperandExprAndSameLiteralValue(t *testing.T) {
+	if got := cleanOperandExpr("  \t\n ", "LHS"); got != "LHS" {
+		t.Errorf("blank expr: got %q, want LHS", got)
+	}
+	if got := cleanOperandExpr("  a +\n\tb  ", "LHS"); got != "a + b" {
+		t.Errorf("multi-whitespace expr: got %q, want 'a + b'", got)
+	}
+	exact32 := strings.Repeat("x", 32)
+	if got := cleanOperandExpr(exact32, "LHS"); got != exact32 {
+		t.Errorf("exact 32 runes must not truncate: got %q", got)
+	}
+	over33 := strings.Repeat("y", 33)
+	wantTrunc := strings.Repeat("y", 29) + "..."
+	if got := cleanOperandExpr(over33, "LHS"); got != wantTrunc {
+		t.Errorf("33 runes must truncate to 32 chars: got %q, want %q", got, wantTrunc)
+	}
+
+	if !sameLiteralValue("18", "18") {
+		t.Error("exact match should be true")
+	}
+	if !sameLiteralValue("18.0", "18") {
+		t.Error(".0 float literal matching integer formatting should be true")
+	}
+	if sameLiteralValue("18.0", "19") {
+		t.Error("mismatched .0 float literal should be false")
+	}
+	if sameLiteralValue("maxRetries", "18") {
+		t.Error("identifier vs literal should be false")
+	}
+}
+
+func TestFormatBoundaryMissHint(t *testing.T) {
+	cases := []struct {
+		name string
+		pt   mutator.MutationPoint
+		hit  engine.BaselineHit
+		want string
+	}{
+		{
+			name: "fixed_rhs_literal_both_sides",
+			pt:   mutator.MutationPoint{Original: token.GEQ, LHSExpr: "age", RHSExpr: "18"},
+			hit: engine.BaselineHit{
+				Reached: true, SawLT: true, SawGT: true, VaryLHS: true,
+				LTA: "10", LTB: "18", GTA: "25", GTB: "18",
+			},
+			want: "boundary age == 18 was never tested (saw age = 10, 25)",
+		},
+		{
+			name: "fixed_rhs_literal_single_side_lt",
+			pt:   mutator.MutationPoint{Original: token.GTR, LHSExpr: "n", RHSExpr: "0"},
+			hit: engine.BaselineHit{
+				Reached: true, SawLT: true,
+				LTA: "-1", LTB: "0",
+			},
+			want: "boundary n == 0 was never tested (saw n = -1)",
+		},
+		{
+			name: "fixed_rhs_literal_single_side_gt",
+			pt:   mutator.MutationPoint{Original: token.GTR, LHSExpr: "n", RHSExpr: "0"},
+			hit: engine.BaselineHit{
+				Reached: true, SawGT: true,
+				GTA: "5", GTB: "0",
+			},
+			want: "boundary n == 0 was never tested (saw n = 5)",
+		},
+		{
+			name: "fixed_rhs_duplicate_samples_deduped",
+			pt:   mutator.MutationPoint{Original: token.GTR, LHSExpr: "n", RHSExpr: "0"},
+			hit: engine.BaselineHit{
+				Reached: true, SawLT: true, SawGT: true,
+				LTA: "5", LTB: "0", GTA: "5", GTB: "0",
+			},
+			want: "boundary n == 0 was never tested (saw n = 5)",
+		},
+		{
+			name: "fixed_rhs_without_side_samples",
+			pt:   mutator.MutationPoint{Original: token.GTR, LHSExpr: "n", RHSExpr: "0"},
+			hit: engine.BaselineHit{
+				Reached: true, VaryLHS: true,
+				LTB: "0",
+			},
+			want: "boundary n == 0 was never tested",
+		},
+		{
+			name: "fixed_rhs_variable_constant_runtime_val",
+			pt:   mutator.MutationPoint{Original: token.LSS, LHSExpr: "v", RHSExpr: "lo"},
+			hit: engine.BaselineHit{
+				Reached: true, SawLT: true, SawGT: true, VaryLHS: true,
+				LTA: "-5", LTB: "1", GTA: "5", GTB: "1",
+			},
+			want: "boundary v == lo (1) was never tested (saw v = -5, 5)",
+		},
+		{
+			name: "fixed_lhs_yoda_literal_ascending_rhs_order",
+			pt:   mutator.MutationPoint{Original: token.LEQ, LHSExpr: "18", RHSExpr: "age"},
+			hit: engine.BaselineHit{
+				Reached: true, SawLT: true, SawGT: true, VaryRHS: true,
+				LTA: "18", LTB: "25", GTA: "18", GTB: "10",
+			},
+			want: "boundary 18 == age was never tested (saw age = 10, 25)",
+		},
+		{
+			name: "fixed_lhs_yoda_duplicate_samples_deduped",
+			pt:   mutator.MutationPoint{Original: token.LEQ, LHSExpr: "18", RHSExpr: "age"},
+			hit: engine.BaselineHit{
+				Reached: true, SawLT: true, SawGT: true, VaryRHS: true,
+				LTA: "18", LTB: "10", GTA: "18", GTB: "10",
+			},
+			want: "boundary 18 == age was never tested (saw age = 10)",
+		},
+		{
+			name: "fixed_lhs_yoda_without_side_samples",
+			pt:   mutator.MutationPoint{Original: token.LEQ, LHSExpr: "18", RHSExpr: "age"},
+			hit: engine.BaselineHit{
+				Reached: true, VaryRHS: true,
+				LTA: "18",
+			},
+			want: "boundary 18 == age was never tested",
+		},
+		{
+			name: "fixed_lhs_yoda_variable_constant_runtime_val",
+			pt:   mutator.MutationPoint{Original: token.LSS, LHSExpr: "minLimit", RHSExpr: "count"},
+			hit: engine.BaselineHit{
+				Reached: true, SawLT: true, VaryRHS: true,
+				LTA: "0", LTB: "3",
+			},
+			want: "boundary minLimit (0) == count was never tested (saw count = 3)",
+		},
+		{
+			name: "both_operands_varied",
+			pt:   mutator.MutationPoint{Original: token.GEQ, LHSExpr: "balance", RHSExpr: "price"},
+			hit: engine.BaselineHit{
+				Reached: true, SawLT: true, SawGT: true, VaryLHS: true, VaryRHS: true,
+				LTA: "20", LTB: "30", GTA: "100", GTB: "50",
+			},
+			want: "boundary balance == price was never tested (saw (20, 30), (100, 50))",
+		},
+		{
+			name: "single_call_two_variables",
+			pt:   mutator.MutationPoint{Original: token.LSS, LHSExpr: "a", RHSExpr: "b"},
+			hit: engine.BaselineHit{
+				Reached: true, SawLT: true,
+				LTA: "5", LTB: "10",
+			},
+			want: "boundary a == b was never tested (saw (5, 10))",
+		},
+		{
+			name: "nan_only_no_lt_or_gt_samples",
+			pt:   mutator.MutationPoint{Original: token.GTR, LHSExpr: "x", RHSExpr: "0.0"},
+			hit: engine.BaselineHit{
+				Reached: true,
+			},
+			want: "boundary x == 0.0 was never tested",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatBoundaryMissHint(tc.pt, tc.hit); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFormatWeakAssertionHint(t *testing.T) {
+	for _, op := range []token.Token{token.GTR, token.GEQ, token.LSS, token.LEQ} {
+		got := formatWeakAssertionHint(mutator.MutationPoint{Original: op, LHSExpr: "a", RHSExpr: "b"})
+		if !strings.Contains(got, "boundary a == b was executed") {
+			t.Errorf("ordered op %s: got %q", op, got)
+		}
+	}
+	for _, op := range []token.Token{token.EQL, token.NEQ} {
+		got := formatWeakAssertionHint(mutator.MutationPoint{Original: op, LHSExpr: "a", RHSExpr: "b"})
+		if !strings.Contains(got, "comparison result flipped at runtime") {
+			t.Errorf("equality op %s: got %q", op, got)
+		}
+	}
+}
+
+func TestRunInstrumented_BoundaryShortcutAndReasons(t *testing.T) {
+	t.Run("boundary_miss_skips_binary_even_when_stub_would_fail", func(t *testing.T) {
+		t.Setenv("MUTEST_STUB", "fail") // if binary were spawned, mutant would be marked KILLED
+
+		pkg := &engine.InstrumentedPackage{
+			ImportPath: "example.com/shortcut",
+			BinaryPath: stubBin,
+			Reached:    map[int]bool{1: true, 2: true},
+			Baseline: map[int]engine.BaselineHit{
+				// ID 1: ordered comparison where a == b was NOT hit -> must skip binary and survive
+				1: {Reached: true, BoundaryHit: false, SawLT: true, LTA: "10", LTB: "18"},
+				// ID 2: ordered comparison where a == b WAS hit -> must run binary and be killed
+				2: {Reached: true, BoundaryHit: true},
+				// ID 3: omitted (unreached) -> must skip binary with ReasonUncovered
+			},
+			Mutations: []mutator.MutationPoint{
+				{MutestID: 1, File: "/x/lib.go", Line: 1, Original: token.GEQ, Mutated: token.GTR, LHSExpr: "age", RHSExpr: "18"},
+				{MutestID: 2, File: "/x/lib.go", Line: 2, Original: token.GTR, Mutated: token.GEQ, LHSExpr: "n", RHSExpr: "0"},
+				{MutestID: 3, File: "/x/lib.go", Line: 3, Original: token.LSS, Mutated: token.LEQ, LHSExpr: "x", RHSExpr: "1"},
+			},
+		}
+
+		s, _ := runPkgs(t, context.Background(), Config{Workers: 1, Timeout: 5 * time.Second}, pkg)
+		if s.Total != 3 || s.Killed != 1 || s.Survived != 2 {
+			t.Fatalf("unexpected summary: %+v", s)
+		}
+		if s.Results[0].Reason != ReasonBoundaryMiss || !strings.Contains(s.Results[0].Hint, "age == 18") {
+			t.Errorf("ID 1 expected ReasonBoundaryMiss with hint, got reason=%q hint=%q", s.Results[0].Reason, s.Results[0].Hint)
+		}
+		if !s.Results[1].Killed || s.Results[1].Reason != "" {
+			t.Errorf("ID 2 expected Killed with empty Reason, got %+v", s.Results[1])
+		}
+		if s.Results[2].Reason != ReasonUncovered {
+			t.Errorf("ID 3 expected ReasonUncovered, got %q", s.Results[2].Reason)
+		}
+	})
+
+	t.Run("equality_never_uses_boundary_shortcut_and_diagnoses_weak_assertion_on_pass", func(t *testing.T) {
+		t.Setenv("MUTEST_STUB", "pass")
+
+		pkg := &engine.InstrumentedPackage{
+			ImportPath: "example.com/weak",
+			BinaryPath: stubBin,
+			Reached:    map[int]bool{1: true},
+			Baseline: map[int]engine.BaselineHit{
+				1: {Reached: true, BoundaryHit: false},
+			},
+			Mutations: []mutator.MutationPoint{
+				{MutestID: 1, File: "/x/lib.go", Line: 1, Original: token.EQL, Mutated: token.NEQ, LHSExpr: "role", RHSExpr: `"admin"`},
+			},
+		}
+
+		s, _ := runPkgs(t, context.Background(), Config{Workers: 1, Timeout: 5 * time.Second}, pkg)
+		if s.Survived != 1 || s.Results[0].Reason != ReasonWeakAssertion {
+			t.Fatalf("expected survived with ReasonWeakAssertion, got %+v", s.Results[0])
+		}
+	})
+}

@@ -64,10 +64,15 @@ func TestToJSONResult(t *testing.T) {
 			Point:    mutator.MutationPoint{File: "/work/bar.go"},
 			Killed:   false,
 			Duration: 50 * time.Millisecond,
+			Reason:   runner.ReasonBoundaryMiss,
+			Hint:     "boundary age == 18 was never tested (saw age = 10, 25)",
 		}
 		jr := ToJSONResult(r, rpc)
 		if jr.Status != "survived" {
 			t.Errorf("expected status survived, got %s", jr.Status)
+		}
+		if jr.Reason != "boundary_miss" || jr.Hint == "" {
+			t.Errorf("expected reason and hint on survived JSONResult, got %+v", jr)
 		}
 	})
 

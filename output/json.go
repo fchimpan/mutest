@@ -25,6 +25,8 @@ type JSONMutationPoint struct {
 // JSONResult is the JSON wire format for a single mutant test result.
 type JSONResult struct {
 	Status   string `json:"status"`
+	Reason   string `json:"reason,omitempty"`
+	Hint     string `json:"hint,omitempty"`
 	File     string `json:"file"`
 	Package  string `json:"package"`
 	Line     int    `json:"line"`
@@ -80,6 +82,9 @@ func ToJSONResult(r runner.Result, rpc *RelPathCache) JSONResult {
 	}
 	if r.Err != nil {
 		jr.Error = r.Err.Error()
+	} else if status == "survived" {
+		jr.Reason = string(r.Reason)
+		jr.Hint = r.Hint
 	}
 	return jr
 }

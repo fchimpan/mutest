@@ -70,7 +70,11 @@ func PrintReport(w io.Writer, s *runner.Summary, rpc *RelPathCache) {
 		fmt.Fprintln(w)
 		fmt.Fprintln(w, "Survived mutants (test gaps):")
 		for i, r := range survived {
-			fmt.Fprintf(w, "  %d. %s:%d:%d  %s\n", i+1, rpc.Get(r.Point.File), r.Point.Line, r.Point.Column, r.Point.Desc)
+			if label := ReasonLabel(r.Reason); label != "" {
+				fmt.Fprintf(w, "  %d. %s:%d:%d  %s  [%s]\n", i+1, rpc.Get(r.Point.File), r.Point.Line, r.Point.Column, r.Point.Desc, label)
+			} else {
+				fmt.Fprintf(w, "  %d. %s:%d:%d  %s\n", i+1, rpc.Get(r.Point.File), r.Point.Line, r.Point.Column, r.Point.Desc)
+			}
 			code, caret := FormatSourceSnippet(r.Point.SourceLine, r.Point.Column, len(r.Point.Original.String()))
 			if code != "" {
 				fmt.Fprintf(w, "      %s\n", code)
@@ -78,7 +82,26 @@ func PrintReport(w io.Writer, s *runner.Summary, rpc *RelPathCache) {
 					fmt.Fprintf(w, "      %s\n", caret)
 				}
 			}
+			if r.Hint != "" {
+				fmt.Fprintf(w, "      Hint: %s\n", r.Hint)
+			}
 		}
+	}
+}
+
+// ReasonLabel returns a concise human-readable badge for a survivor classification.
+func ReasonLabel(reason runner.SurvivorReason) string {
+	switch reason {
+	case runner.ReasonNoTests:
+		return "no test files"
+	case runner.ReasonUncovered:
+		return "uncovered"
+	case runner.ReasonBoundaryMiss:
+		return "boundary not tested"
+	case runner.ReasonWeakAssertion:
+		return "weak assertion or equivalent"
+	default:
+		return ""
 	}
 }
 

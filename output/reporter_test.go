@@ -127,6 +127,44 @@ func TestReporter_ProgressFunc_TextEmitsStatus(t *testing.T) {
 	}
 }
 
+func TestReporter_ProgressFunc_TextEmitsSurvivorBadgeAndHintOnlyOnSurvived(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	rep := NewReporter(config.Config{}, &stdout, &stderr, "/")
+	pf := rep.ProgressFunc()
+
+	pf(runner.Result{
+		Point:  mutator.MutationPoint{File: "/foo.go", Line: 5, Column: 3, Desc: ">= to >"},
+		Reason: runner.ReasonBoundaryMiss,
+		Hint:   "boundary age == 18 was never tested (saw age = 10, 25)",
+	}, 1, 4)
+	// Survived without reason/hint omits trailing tag and Hint line.
+	pf(runner.Result{
+		Point: mutator.MutationPoint{File: "/foo.go", Line: 6, Column: 3, Desc: "< to <="},
+	}, 2, 4)
+	// Non-survived results (killed / errored) must never emit survivor tags or hints.
+	pf(runner.Result{
+		Point:  mutator.MutationPoint{File: "/foo.go", Line: 7, Column: 3, Desc: "> to >="},
+		Killed: true,
+		Reason: runner.ReasonBoundaryMiss,
+		Hint:   "should not print",
+	}, 3, 4)
+	pf(runner.Result{
+		Point:  mutator.MutationPoint{File: "/foo.go", Line: 8, Column: 3, Desc: "== to !="},
+		Err:    errors.New("exec error"),
+		Reason: runner.ReasonBoundaryMiss,
+		Hint:   "should not print",
+	}, 4, 4)
+
+	want := "--- SURVIVED: foo.go:5:3  >= to > (0.00s) [boundary not tested]\n" +
+		"        Hint: boundary age == 18 was never tested (saw age = 10, 25)\n" +
+		"--- SURVIVED: foo.go:6:3  < to <= (0.00s)\n" +
+		"--- KILLED: foo.go:7:3  > to >= (0.00s)\n" +
+		"--- ERROR: foo.go:8:3  == to != (0.00s)\n"
+	if stdout.String() != want {
+		t.Errorf("got:\n%s\nwant:\n%s", stdout.String(), want)
+	}
+}
+
 func TestReporter_ProgressFunc_TextVerboseWithOutput(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	rep := NewReporter(config.Config{Verbose: true}, &stdout, &stderr, "/")
