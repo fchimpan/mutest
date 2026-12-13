@@ -415,11 +415,8 @@ func buildCommentOnlyLines(fset *token.FileSet, file *ast.File, src []byte) map[
 			}
 			endLine := fset.PositionFor(c.End(), false).Line
 			endOffset := tf.Offset(c.End())
-			lineEnd := len(src)
-			if relNL := bytes.IndexByte(src[endOffset:], '\n'); relNL >= 0 {
-				lineEnd = endOffset + relNL
-			}
-			if len(bytes.TrimSpace(src[endOffset:lineEnd])) == 0 {
+			tail, _, _ := bytes.Cut(src[endOffset:], []byte{'\n'})
+			if len(bytes.TrimSpace(tail)) == 0 {
 				for l := startLine; l <= endLine; l++ {
 					lines[l] = true
 				}

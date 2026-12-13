@@ -713,17 +713,29 @@ func NestedSameLine(xs []int) bool {
 			name: "standalone block comment skip followed by multiline block comment reason",
 			src: `package skip
 
-func BlockComments(a, b int) int {
+func BlockComments(a int) int {
 	/*mutest:skip*/
-	/* Equivalent mutant:
-	   equal operands return the same value. */
-	if a > b {
-		return a
+	/* Non-equivalent threshold check:
+	   skipped across multiline block comment. */
+	if a > 10 {
+		return 1
 	}
-	return b
+	return 0
 }
 `,
 			wantDescs: nil,
+		},
+		{
+			name: "standalone skip stops before line with inline block comment and code",
+			src: `package skip
+
+func StopsAtInlineCodeAfterBlockComment(a, b int) bool {
+	//mutest:skip
+	/* inline note */ x := a > 0
+	return x || b < 0
+}
+`,
+			wantDescs: []string{"< to <="},
 		},
 		{
 			name: "block comment skip followed by code on same line skips only that block",
