@@ -29,9 +29,10 @@ type InstrumentedPackage struct {
 	BinaryPath       string
 	Dir              string // absolute package source directory; used as the test binary's cwd
 	Mutations        []mutator.MutationPoint
-	NoTests          bool          // true when the package has no test files (no binary is built)
-	Reached          map[int]bool  // 1-based MutestIDs reached during VerifyBaseline; nil if not recorded
-	BaselineDuration time.Duration // wall-clock duration of VerifyBaseline for this package
+	NoTests          bool                // true when the package has no test files (no binary is built)
+	Reached          map[int]bool        // 1-based MutestIDs reached during VerifyBaseline; nil if not recorded
+	Baseline         map[int]BaselineHit // rich per-ID runtime telemetry from VerifyBaseline; nil if unavailable
+	BaselineDuration time.Duration       // wall-clock duration of VerifyBaseline for this package
 	TempDir          string
 	OverlayPath      string
 }
@@ -81,6 +82,9 @@ func (e *Engine) InstrumentAll(points []mutator.MutationPoint) (map[string]*Inst
 			CleanupInstrumented(result)
 			return nil, fmt.Errorf("instrument %s: %w", importPath, err)
 		}
+		for rank, idx := range indices {
+			points[idx] = pkg.Mutations[rank]
+		}
 		result[importPath] = pkg
 	}
 
@@ -89,10 +93,11 @@ func (e *Engine) InstrumentAll(points []mutator.MutationPoint) (map[string]*Inst
 
 // instrumentPackage instruments a single package with all its mutations.
 func (e *Engine) instrumentPackage(importPath string, points []mutator.MutationPoint) (_ *InstrumentedPackage, retErr error) {
-	// Group points by file.
-	byFile := make(map[string][]mutator.MutationPoint)
-	for _, p := range points {
-		byFile[p.File] = append(byFile[p.File], p)
+	// Group point indices by file so operand metadata populated during AST
+	// instrumentation flows back into points (and pkg.Mutations).
+	byFileIdx := make(map[string][]int)
+	for i, p := range points {
+		byFileIdx[p.File] = append(byFileIdx[p.File], i)
 	}
 
 	tempDir, err := os.MkdirTemp("", "mutest-inst-*")
@@ -109,7 +114,18 @@ func (e *Engine) instrumentPackage(importPath string, points []mutator.MutationP
 	var allHelpers []helperSpec
 	fileIdx := 0
 
-	for filePath, filePoints := range byFile {
+	filePaths := make([]string, 0, len(byFileIdx))
+	for fp := range byFileIdx {
+		filePaths = append(filePaths, fp)
+	}
+	sort.Strings(filePaths)
+
+	for _, filePath := range filePaths {
+		idxs := byFileIdx[filePath]
+		filePoints := make([]mutator.MutationPoint, len(idxs))
+		for i, origIdx := range idxs {
+			filePoints[i] = points[origIdx]
+		}
 		src := e.sourceCache[filePath]
 		if src == nil {
 			return nil, fmt.Errorf("source not cached for %s", filePath)
@@ -118,6 +134,9 @@ func (e *Engine) instrumentPackage(importPath string, points []mutator.MutationP
 		instrumented, helpers, err := instrumentFile(src, filePath, filePoints)
 		if err != nil {
 			return nil, fmt.Errorf("instrument %s: %w", filePath, err)
+		}
+		for i, origIdx := range idxs {
+			points[origIdx] = filePoints[i]
 		}
 
 		// Use sequential filenames to avoid filepath.Base collisions.
@@ -200,9 +219,9 @@ func instrumentFile(src []byte, filePath string, points []mutator.MutationPoint)
 
 	// Build a map keyed on (NodeID, Original) to handle multiple mutators
 	// that assign the same NodeID independently.
-	pointByKey := make(map[nodeKey]mutator.MutationPoint)
-	for _, p := range points {
-		pointByKey[nodeKey{p.NodeID, p.Original}] = p
+	pointIdxByKey := make(map[nodeKey]int, len(points))
+	for i, p := range points {
+		pointIdxByKey[nodeKey{p.NodeID, p.Original}] = i
 	}
 
 	// Phase 1: Collect all mutation targets with their byte positions.
@@ -216,13 +235,19 @@ func instrumentFile(src []byte, filePath string, points []mutator.MutationPoint)
 		}
 
 		key := nodeKey{nodeID, bin.Op}
-		if pt, exists := pointByKey[key]; exists {
+		if idx, exists := pointIdxByKey[key]; exists {
+			xStart := fset.Position(bin.X.Pos()).Offset
+			xEnd := fset.Position(bin.X.End()).Offset
+			yStart := fset.Position(bin.Y.Pos()).Offset
+			yEnd := fset.Position(bin.Y.End()).Offset
+			points[idx].LHSExpr = strings.TrimSpace(string(src[xStart:xEnd]))
+			points[idx].RHSExpr = strings.TrimSpace(string(src[yStart:yEnd]))
 			targets = append(targets, mutTarget{
-				xStart: fset.Position(bin.X.Pos()).Offset,
-				xEnd:   fset.Position(bin.X.End()).Offset,
-				yStart: fset.Position(bin.Y.Pos()).Offset,
-				yEnd:   fset.Position(bin.Y.End()).Offset,
-				point:  pt,
+				xStart: xStart,
+				xEnd:   xEnd,
+				yStart: yStart,
+				yEnd:   yEnd,
+				point:  points[idx],
 			})
 		}
 
@@ -271,8 +296,9 @@ func instrumentFile(src []byte, filePath string, points []mutator.MutationPoint)
 			// defined-bool-type contexts keep compiling.
 			callExpr = fmt.Sprintf("(%s %s %s) != _mutest_on(%d)", lhs, pt.Original.String(), rhs, pt.MutestID)
 		} else if pt.Constant {
-			// Keep arbitrary-precision constant operands in their original context.
-			callExpr = fmt.Sprintf("((%s %s %s) != (_mutest_on(%d) && (%s == %s)))", lhs, pt.Original.String(), rhs, pt.MutestID, lhs, rhs)
+			// Keep arbitrary-precision constant operands in their original context
+			// while still recording whether the constant boundary LHS == RHS holds.
+			callExpr = fmt.Sprintf("((%s %s %s) != _mutest_on_const(%d, (%s) == (%s)))", lhs, pt.Original.String(), rhs, pt.MutestID, lhs, rhs)
 		} else {
 			// Ordered mutations are not negations (`>` vs `>=`), so they go
 			// through a generic helper instead. Compare against `(0 == 1)` rather
@@ -386,9 +412,22 @@ func generateRuntime(pkg string, helpers []helperSpec, maxIDs ...int) []byte {
 
 	b.WriteString("import (\n")
 	b.WriteString("\t_mutest_os \"os\"\n")
+	if len(helpers) > 0 {
+		b.WriteString("\t_mutest_reflect \"reflect\"\n")
+	}
 	b.WriteString("\t_mutest_strconv \"strconv\"\n")
 	b.WriteString("\t_mutest_sync \"sync\"\n")
 	b.WriteString("\t_mutest_atomic \"sync/atomic\"\n")
+	b.WriteString(")\n\n")
+
+	b.WriteString("const (\n")
+	b.WriteString("\t_mutest_f_reached  uint32 = 1 << 0\n")
+	b.WriteString("\t_mutest_f_boundary uint32 = 1 << 1\n")
+	b.WriteString("\t_mutest_f_lt       uint32 = 1 << 2\n")
+	b.WriteString("\t_mutest_f_gt       uint32 = 1 << 3\n")
+	b.WriteString("\t_mutest_f_vary_lhs uint32 = 1 << 4\n")
+	b.WriteString("\t_mutest_f_vary_rhs uint32 = 1 << 5\n")
+	b.WriteString("\t_mutest_max_writes uint32 = 8\n")
 	b.WriteString(")\n\n")
 
 	// Use sync.Once to ensure _mutest_active is initialized before first use,
@@ -398,7 +437,7 @@ func generateRuntime(pkg string, helpers []helperSpec, maxIDs ...int) []byte {
 	b.WriteString("var (\n")
 	b.WriteString("\t_mutest_active   int\n")
 	b.WriteString("\t_mutest_hit_file *_mutest_os.File\n")
-	fmt.Fprintf(&b, "\t_mutest_hits     [%d]_mutest_atomic.Bool\n", maxID+1)
+	fmt.Fprintf(&b, "\t_mutest_flags    [%d]_mutest_atomic.Uint32\n", maxID+1)
 	b.WriteString("\t_mutest_once     _mutest_sync.Once\n")
 	b.WriteString(")\n\n")
 	b.WriteString("func init() {\n")
@@ -410,8 +449,8 @@ func generateRuntime(pkg string, helpers []helperSpec, maxIDs ...int) []byte {
 	b.WriteString("\t\t\t_mutest_active, _ = _mutest_strconv.Atoi(s)\n")
 	b.WriteString("\t\t}\n")
 	b.WriteString("\t\tif p := _mutest_os.Getenv(\"MUTEST_HIT_FILE\"); p != \"\" {\n")
-	b.WriteString("\t\t\tif f, err := _mutest_os.OpenFile(p, _mutest_os.O_WRONLY|_mutest_os.O_CREATE, 0600); err == nil {\n")
-	b.WriteString("\t\t\t\tvar hdr [1]byte = [1]byte{1}\n")
+	b.WriteString("\t\t\tif f, err := _mutest_os.OpenFile(p, _mutest_os.O_WRONLY|_mutest_os.O_CREATE|_mutest_os.O_TRUNC, 0600); err == nil {\n")
+	b.WriteString("\t\t\t\tvar hdr [8]byte = [8]byte{2, 'M', 'U', 'T', 0, 0, 0, 0}\n")
 	b.WriteString("\t\t\t\tif _, werr := f.WriteAt(hdr[:], 0); werr == nil {\n")
 	b.WriteString("\t\t\t\t\t_mutest_hit_file = f\n")
 	b.WriteString("\t\t\t\t} else {\n")
@@ -422,29 +461,237 @@ func generateRuntime(pkg string, helpers []helperSpec, maxIDs ...int) []byte {
 	b.WriteString("\t})\n")
 	b.WriteString("}\n\n")
 
-	b.WriteString("func _mutest_record_hit(id int) {\n")
-	b.WriteString("\tif _mutest_hit_file != nil && id > 0 && id < len(_mutest_hits) {\n")
-	b.WriteString("\t\tif !_mutest_hits[id].Load() && _mutest_hits[id].CompareAndSwap(false, true) {\n")
-	b.WriteString("\t\t\tvar b [1]byte = [1]byte{1}\n")
-	b.WriteString("\t\t\t_, _ = _mutest_hit_file.WriteAt(b[:], int64(id))\n")
+	b.WriteString("func _mutest_set_flags(id int, bits uint32) {\n")
+	b.WriteString("\tif _mutest_hit_file != nil && id > 0 && id < len(_mutest_flags) {\n")
+	b.WriteString("\t\tfor {\n")
+	b.WriteString("\t\t\told := _mutest_flags[id].Load()\n")
+	b.WriteString("\t\t\tnext := old | bits\n")
+	b.WriteString("\t\t\tif next == old {\n")
+	b.WriteString("\t\t\t\treturn\n")
+	b.WriteString("\t\t\t}\n")
+	b.WriteString("\t\t\tif _mutest_flags[id].CompareAndSwap(old, next) {\n")
+	b.WriteString("\t\t\t\tvar buf [1]byte = [1]byte{byte(next)}\n")
+	b.WriteString("\t\t\t\t_, _ = _mutest_hit_file.WriteAt(buf[:], int64(8+(id-1)*128))\n")
+	b.WriteString("\t\t\t\treturn\n")
+	b.WriteString("\t\t\t}\n")
 	b.WriteString("\t\t}\n")
 	b.WriteString("\t}\n")
+	b.WriteString("}\n\n")
+
+	b.WriteString("func _mutest_record_hit(id int) {\n")
+	b.WriteString("\t_mutest_set_flags(id, _mutest_f_reached)\n")
 	b.WriteString("}\n\n")
 
 	b.WriteString("func _mutest_on(id int) bool {\n")
 	b.WriteString("\t_mutest_init()\n")
 	b.WriteString("\t_mutest_record_hit(id)\n")
 	b.WriteString("\treturn _mutest_active == id\n")
+	b.WriteString("}\n\n")
+
+	b.WriteString("func _mutest_on_const(id int, eq bool) bool {\n")
+	b.WriteString("\t_mutest_init()\n")
+	b.WriteString("\tbits := _mutest_f_reached\n")
+	b.WriteString("\tif eq {\n")
+	b.WriteString("\t\tbits |= _mutest_f_boundary\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\t_mutest_set_flags(id, bits)\n")
+	b.WriteString("\treturn _mutest_active == id && eq\n")
 	b.WriteString("}\n")
 
 	if len(helpers) > 0 {
-		b.WriteString("type _mutest_ordered interface { ~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr | ~float32 | ~float64 | ~string }\n")
+		b.WriteString("\ntype _mutest_ordered interface { ~int | ~int8 | ~int16 | ~int32 | ~int64 | ~uint | ~uint8 | ~uint16 | ~uint32 | ~uint64 | ~uintptr | ~float32 | ~float64 | ~string }\n\n")
+		b.WriteString("type _mutest_slot struct {\n")
+		b.WriteString("\tmu       _mutest_sync.Mutex\n")
+		b.WriteString("\thasFirst bool\n")
+		b.WriteString("\tfirstA   interface{}\n")
+		b.WriteString("\tfirstB   interface{}\n")
+		b.WriteString("\thasLT    bool\n")
+		b.WriteString("\tltA      interface{}\n")
+		b.WriteString("\tltB      interface{}\n")
+		b.WriteString("\tltAStr   string\n")
+		b.WriteString("\tltBStr   string\n")
+		b.WriteString("\thasGT    bool\n")
+		b.WriteString("\tgtA      interface{}\n")
+		b.WriteString("\tgtB      interface{}\n")
+		b.WriteString("\tgtAStr   string\n")
+		b.WriteString("\tgtBStr   string\n")
+		b.WriteString("}\n\n")
+		b.WriteString("var (\n")
+		fmt.Fprintf(&b, "\t_mutest_writes [%d]_mutest_atomic.Uint32\n", maxID+1)
+		fmt.Fprintf(&b, "\t_mutest_slots  [%d]_mutest_slot\n", maxID+1)
+		b.WriteString(")\n\n")
+		b.WriteString("func _mutest_format_str(s string) string {\n")
+		b.WriteString("\tout := \"\\\"\"\n")
+		b.WriteString("\tfor _, r := range s {\n")
+		b.WriteString("\t\tq := _mutest_strconv.QuoteRune(r)\n")
+		b.WriteString("\t\tinner := q[1 : len(q)-1]\n")
+		b.WriteString("\t\tif inner == \"\\\"\" {\n")
+		b.WriteString("\t\t\tinner = \"\\\\\\\"\"\n")
+		b.WriteString("\t\t} else if inner == \"\\\\'\" {\n")
+		b.WriteString("\t\t\tinner = \"'\"\n")
+		b.WriteString("\t\t}\n")
+		b.WriteString("\t\tif len(out)+len(inner)+4 > 28 {\n")
+		b.WriteString("\t\t\treturn out + \"\\\"...\"\n")
+		b.WriteString("\t\t}\n")
+		b.WriteString("\t\tout += inner\n")
+		b.WriteString("\t}\n")
+		b.WriteString("\treturn out + \"\\\"\"\n")
+		b.WriteString("}\n\n")
+		b.WriteString("func _mutest_format_val(v interface{}) string {\n")
+		b.WriteString("\trv := _mutest_reflect.ValueOf(v)\n")
+		b.WriteString("\tswitch rv.Kind() {\n")
+		b.WriteString("\tcase _mutest_reflect.Int, _mutest_reflect.Int8, _mutest_reflect.Int16, _mutest_reflect.Int32, _mutest_reflect.Int64:\n")
+		b.WriteString("\t\treturn _mutest_strconv.FormatInt(rv.Int(), 10)\n")
+		b.WriteString("\tcase _mutest_reflect.Uint, _mutest_reflect.Uint8, _mutest_reflect.Uint16, _mutest_reflect.Uint32, _mutest_reflect.Uint64, _mutest_reflect.Uintptr:\n")
+		b.WriteString("\t\treturn _mutest_strconv.FormatUint(rv.Uint(), 10)\n")
+		b.WriteString("\tcase _mutest_reflect.Float32:\n")
+		b.WriteString("\t\treturn _mutest_strconv.FormatFloat(rv.Float(), 'g', -1, 32)\n")
+		b.WriteString("\tcase _mutest_reflect.Float64:\n")
+		b.WriteString("\t\treturn _mutest_strconv.FormatFloat(rv.Float(), 'g', -1, 64)\n")
+		b.WriteString("\tcase _mutest_reflect.String:\n")
+		b.WriteString("\t\treturn _mutest_format_str(rv.String())\n")
+		b.WriteString("\tdefault:\n")
+		b.WriteString("\t\treturn \"?\"\n")
+		b.WriteString("\t}\n")
+		b.WriteString("}\n\n")
+		b.WriteString("func _mutest_put_str(dst []byte, pos int, v string) {\n")
+		b.WriteString("\tn := len(v)\n")
+		b.WriteString("\tif n > 28 {\n")
+		b.WriteString("\t\tn = 28\n")
+		b.WriteString("\t}\n")
+		b.WriteString("\tdst[pos] = byte(n)\n")
+		b.WriteString("\tfor i := 0; i < n; i++ {\n")
+		b.WriteString("\t\tdst[pos+1+i] = v[i]\n")
+		b.WriteString("\t}\n")
+		b.WriteString("}\n\n")
+		b.WriteString("func _mutest_flush_slot(id int, flags byte, s *_mutest_slot) {\n")
+		b.WriteString("\tvar buf [128]byte\n")
+		b.WriteString("\tbuf[0] = flags\n")
+		b.WriteString("\t_mutest_put_str(buf[:], 1, s.ltAStr)\n")
+		b.WriteString("\t_mutest_put_str(buf[:], 30, s.ltBStr)\n")
+		b.WriteString("\t_mutest_put_str(buf[:], 59, s.gtAStr)\n")
+		b.WriteString("\t_mutest_put_str(buf[:], 88, s.gtBStr)\n")
+		b.WriteString("\t_, _ = _mutest_hit_file.WriteAt(buf[:], int64(8+(id-1)*128))\n")
+		b.WriteString("}\n\n")
+		b.WriteString("func _mutest_record_cmp[T _mutest_ordered](id int, a, b T) {\n")
+		b.WriteString("\tif _mutest_hit_file == nil || id <= 0 || id >= len(_mutest_flags) {\n")
+		b.WriteString("\t\treturn\n")
+		b.WriteString("\t}\n")
+		b.WriteString("\tflags := _mutest_flags[id].Load()\n")
+		b.WriteString("\tif a == b {\n")
+		b.WriteString("\t\tif flags&_mutest_f_boundary == 0 {\n")
+		b.WriteString("\t\t\ts := &_mutest_slots[id]\n")
+		b.WriteString("\t\t\ts.mu.Lock()\n")
+		b.WriteString("\t\t\tcur := _mutest_flags[id].Load()\n")
+		b.WriteString("\t\t\tif cur&_mutest_f_boundary == 0 {\n")
+		b.WriteString("\t\t\t\tnext := cur | _mutest_f_reached | _mutest_f_boundary\n")
+		b.WriteString("\t\t\t\t_mutest_flags[id].Store(next)\n")
+		b.WriteString("\t\t\t\tvar buf [1]byte = [1]byte{byte(next)}\n")
+		b.WriteString("\t\t\t\t_, _ = _mutest_hit_file.WriteAt(buf[:], int64(8+(id-1)*128))\n")
+		b.WriteString("\t\t\t}\n")
+		b.WriteString("\t\t\ts.mu.Unlock()\n")
+		b.WriteString("\t\t}\n")
+		b.WriteString("\t\treturn\n")
+		b.WriteString("\t}\n")
+		b.WriteString("\tif flags&_mutest_f_boundary != 0 {\n")
+		b.WriteString("\t\treturn\n")
+		b.WriteString("\t}\n")
+		b.WriteString("\tisLT := a < b\n")
+		b.WriteString("\tisGT := !isLT && a > b\n")
+		b.WriteString("\tif _mutest_writes[id].Load() >= _mutest_max_writes {\n")
+		b.WriteString("\t\tneed := _mutest_f_reached\n")
+		b.WriteString("\t\tif isLT {\n")
+		b.WriteString("\t\t\tneed |= _mutest_f_lt\n")
+		b.WriteString("\t\t} else if isGT {\n")
+		b.WriteString("\t\t\tneed |= _mutest_f_gt\n")
+		b.WriteString("\t\t}\n")
+		b.WriteString("\t\tif flags&need == need {\n")
+		b.WriteString("\t\t\treturn\n")
+		b.WriteString("\t\t}\n")
+		b.WriteString("\t}\n")
+		b.WriteString("\ts := &_mutest_slots[id]\n")
+		b.WriteString("\ts.mu.Lock()\n")
+		b.WriteString("\tdefer s.mu.Unlock()\n")
+		b.WriteString("\tcur := _mutest_flags[id].Load()\n")
+		b.WriteString("\tif cur&_mutest_f_boundary != 0 {\n")
+		b.WriteString("\t\treturn\n")
+		b.WriteString("\t}\n")
+		b.WriteString("\tnext := cur | _mutest_f_reached\n")
+		b.WriteString("\tdirty := next != cur\n")
+		b.WriteString("\tif !s.hasFirst {\n")
+		b.WriteString("\t\ts.hasFirst = true\n")
+		b.WriteString("\t\ts.firstA = a\n")
+		b.WriteString("\t\ts.firstB = b\n")
+		b.WriteString("\t} else {\n")
+		b.WriteString("\t\tif prevA, ok := s.firstA.(T); !ok || prevA != a {\n")
+		b.WriteString("\t\t\tif next&_mutest_f_vary_lhs == 0 {\n")
+		b.WriteString("\t\t\t\tnext |= _mutest_f_vary_lhs\n")
+		b.WriteString("\t\t\t\tdirty = true\n")
+		b.WriteString("\t\t\t}\n")
+		b.WriteString("\t\t}\n")
+		b.WriteString("\t\tif prevB, ok := s.firstB.(T); !ok || prevB != b {\n")
+		b.WriteString("\t\t\tif next&_mutest_f_vary_rhs == 0 {\n")
+		b.WriteString("\t\t\t\tnext |= _mutest_f_vary_rhs\n")
+		b.WriteString("\t\t\t\tdirty = true\n")
+		b.WriteString("\t\t\t}\n")
+		b.WriteString("\t\t}\n")
+		b.WriteString("\t}\n")
+		b.WriteString("\tcanRefine := _mutest_writes[id].Load() < _mutest_max_writes\n")
+		b.WriteString("\tif isLT {\n")
+		b.WriteString("\t\tnext |= _mutest_f_lt\n")
+		b.WriteString("\t\tupdate := !s.hasLT\n")
+		b.WriteString("\t\tif !update && canRefine {\n")
+		b.WriteString("\t\t\tprevA, okA := s.ltA.(T)\n")
+		b.WriteString("\t\t\tprevB, okB := s.ltB.(T)\n")
+		b.WriteString("\t\t\tif okA && okB && ((prevB == b && a > prevA) || (prevA == a && b < prevB)) {\n")
+		b.WriteString("\t\t\t\tupdate = true\n")
+		b.WriteString("\t\t\t}\n")
+		b.WriteString("\t\t}\n")
+		b.WriteString("\t\tif update {\n")
+		b.WriteString("\t\t\ts.hasLT = true\n")
+		b.WriteString("\t\t\ts.ltA = a\n")
+		b.WriteString("\t\t\ts.ltB = b\n")
+		b.WriteString("\t\t\ts.ltAStr = _mutest_format_val(a)\n")
+		b.WriteString("\t\t\ts.ltBStr = _mutest_format_val(b)\n")
+		b.WriteString("\t\t\t_mutest_writes[id].Add(1)\n")
+		b.WriteString("\t\t\tdirty = true\n")
+		b.WriteString("\t\t}\n")
+		b.WriteString("\t} else if isGT {\n")
+		b.WriteString("\t\tnext |= _mutest_f_gt\n")
+		b.WriteString("\t\tupdate := !s.hasGT\n")
+		b.WriteString("\t\tif !update && canRefine {\n")
+		b.WriteString("\t\t\tprevA, okA := s.gtA.(T)\n")
+		b.WriteString("\t\t\tprevB, okB := s.gtB.(T)\n")
+		b.WriteString("\t\t\tif okA && okB && ((prevB == b && a < prevA) || (prevA == a && b > prevB)) {\n")
+		b.WriteString("\t\t\t\tupdate = true\n")
+		b.WriteString("\t\t\t}\n")
+		b.WriteString("\t\t}\n")
+		b.WriteString("\t\tif update {\n")
+		b.WriteString("\t\t\ts.hasGT = true\n")
+		b.WriteString("\t\t\ts.gtA = a\n")
+		b.WriteString("\t\t\ts.gtB = b\n")
+		b.WriteString("\t\t\ts.gtAStr = _mutest_format_val(a)\n")
+		b.WriteString("\t\t\ts.gtBStr = _mutest_format_val(b)\n")
+		b.WriteString("\t\t\t_mutest_writes[id].Add(1)\n")
+		b.WriteString("\t\t\tdirty = true\n")
+		b.WriteString("\t\t}\n")
+		b.WriteString("\t}\n")
+		b.WriteString("\tif next != cur {\n")
+		b.WriteString("\t\t_mutest_flags[id].Store(next)\n")
+		b.WriteString("\t\tdirty = true\n")
+		b.WriteString("\t}\n")
+		b.WriteString("\tif dirty {\n")
+		b.WriteString("\t\t_mutest_flush_slot(id, byte(next), s)\n")
+		b.WriteString("\t}\n")
+		b.WriteString("}\n")
 	}
 	for _, h := range helpers {
 		b.WriteString("\n")
 		fmt.Fprintf(&b, "func _mutest_cmp_%d[T _mutest_ordered](a, b T) bool {\n", h.ID)
 		b.WriteString("\t_mutest_init()\n")
-		fmt.Fprintf(&b, "\t_mutest_record_hit(%d)\n", h.ID)
+		b.WriteString("\tif _mutest_hit_file != nil {\n")
+		fmt.Fprintf(&b, "\t\t_mutest_record_cmp(%d, a, b)\n", h.ID)
+		b.WriteString("\t}\n")
 		fmt.Fprintf(&b, "\tif _mutest_active == %d {\n", h.ID)
 		fmt.Fprintf(&b, "\t\treturn a %s b\n", h.Mutated.String())
 		b.WriteString("\t}\n")

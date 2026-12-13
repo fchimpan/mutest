@@ -244,3 +244,64 @@ func TestFormatSourceSnippetAndPrintReport(t *testing.T) {
 		t.Errorf("expected code line without caret when column out of bounds, got:\n%s", out)
 	}
 }
+
+func TestPrintReport_WithReasonsAndHints(t *testing.T) {
+	if got := ReasonLabel(runner.ReasonNoTests); got != "no test files" {
+		t.Errorf("ReasonNoTests: got %q", got)
+	}
+	if got := ReasonLabel(runner.ReasonUncovered); got != "uncovered" {
+		t.Errorf("ReasonUncovered: got %q", got)
+	}
+	if got := ReasonLabel(runner.ReasonBoundaryMiss); got != "boundary not tested" {
+		t.Errorf("ReasonBoundaryMiss: got %q", got)
+	}
+	if got := ReasonLabel(runner.ReasonWeakAssertion); got != "weak assertion or equivalent" {
+		t.Errorf("ReasonWeakAssertion: got %q", got)
+	}
+	if got := ReasonLabel(""); got != "" {
+		t.Errorf("empty reason: got %q", got)
+	}
+
+	var buf bytes.Buffer
+	summary := &runner.Summary{
+		Total:    2,
+		Survived: 2,
+		Duration: 5 * time.Millisecond,
+		Results: []runner.Result{
+			{
+				Point: mutator.MutationPoint{
+					File:       "/base/age.go",
+					Line:       4,
+					Column:     13,
+					Original:   token.GEQ,
+					Desc:       ">= to >",
+					SourceLine: "\treturn age >= 18",
+				},
+				Reason: runner.ReasonBoundaryMiss,
+				Hint:   "boundary age == 18 was never tested (saw age = 10, 25)",
+			},
+			{
+				Point: mutator.MutationPoint{
+					File:     "/base/dead.go",
+					Line:     9,
+					Column:   9,
+					Original: token.GTR,
+					Desc:     "> to >=",
+				},
+				Reason: runner.ReasonUncovered,
+				Hint:   "no test executed this comparison",
+			},
+		},
+	}
+	PrintReport(&buf, summary, NewRelPathCache("/base"))
+	out := buf.String()
+
+	want1 := "  1. age.go:4:13  >= to >  [boundary not tested]\n      return age >= 18\n                 ^^\n      Hint: boundary age == 18 was never tested (saw age = 10, 25)\n"
+	if !strings.Contains(out, want1) {
+		t.Errorf("expected formatted boundary diagnosis, got:\n%s", out)
+	}
+	want2 := "  2. dead.go:9:9  > to >=  [uncovered]\n      Hint: no test executed this comparison\n"
+	if !strings.Contains(out, want2) {
+		t.Errorf("expected uncovered diagnosis, got:\n%s", out)
+	}
+}

@@ -78,8 +78,18 @@ func (r *Reporter) ProgressFunc() runner.ProgressFunc {
 		}
 	}
 	return func(res runner.Result, done, total int) {
-		fmt.Fprintf(r.stdout, "--- %s: %s:%d:%d  %s (%.2fs)\n",
-			statusOf(res), r.rpc.Get(res.Point.File), res.Point.Line, res.Point.Column, res.Point.Desc, res.Duration.Seconds())
+		isSurvived := !res.Killed && !res.TimedOut && !res.Canceled && res.Err == nil
+		tag := ""
+		if isSurvived {
+			if label := ReasonLabel(res.Reason); label != "" {
+				tag = " [" + label + "]"
+			}
+		}
+		fmt.Fprintf(r.stdout, "--- %s: %s:%d:%d  %s (%.2fs)%s\n",
+			statusOf(res), r.rpc.Get(res.Point.File), res.Point.Line, res.Point.Column, res.Point.Desc, res.Duration.Seconds(), tag)
+		if isSurvived && res.Hint != "" {
+			fmt.Fprintf(r.stdout, "        Hint: %s\n", res.Hint)
+		}
 		if r.cfg.Verbose && res.Output != "" {
 			for line := range strings.SplitSeq(strings.TrimRight(res.Output, "\n"), "\n") {
 				fmt.Fprintf(r.stdout, "        %s\n", line)
