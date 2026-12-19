@@ -239,7 +239,15 @@ launch:
 			// Neutralize any MUTEST_ID inherited from the caller's environment:
 			// ID 0 activates no mutation (helper IDs are 1-based), and os/exec
 			// keeps the last duplicate key, so this append always wins.
-			cmd.Env = append(os.Environ(), "MUTEST_ID=0", "MUTEST_PKG="+p.ImportPath, "MUTEST_HIT_FILE="+hitPath, "MUTEST_HIT_PKG="+p.ImportPath)
+			cmd.Env = append(os.Environ(),
+				"MUTEST_ID=0",
+				"MUTEST_PKG="+p.ImportPath,
+				"MUTEST_HIT_FILE="+hitPath,
+				"MUTEST_HIT_PKG="+p.ImportPath,
+				"MUTEST_LOOP_BOUND=0",
+				"MUTEST_PKG_LOOP_BOUND=0",
+				"MUTEST_LOOP_FILE=",
+			)
 			output, err := process.CombinedOutput(cmd, 64<<10)
 			if err != nil {
 				mu.Lock()
@@ -317,19 +325,52 @@ func testMutantRuntime(ctx context.Context, pkg *engine.InstrumentedPackage, r R
 
 	cmd := process.Command(testCtx, pkg.BinaryPath, testArgsWithTimeout(timeout, cfg.Run, cfg.Short)...)
 	cmd.Dir = pkg.Dir
-	cmd.Env = append(os.Environ(), fmt.Sprintf("MUTEST_ID=%d", pt.MutestID), "MUTEST_PKG="+pkg.ImportPath, "MUTEST_HIT_FILE=", "MUTEST_HIT_PKG=")
+	var loopPath string
+	var loopBound, pkgLoopBound uint64
+	if pkg.Baseline != nil && pkg.TempDir != "" {
+		if hit, ok := pkg.Baseline[pt.MutestID]; ok && hit.CallBound > 0 {
+			loopBound = hit.CallBound
+			pkgLoopBound = packageCallBound(pkg.Baseline)
+			loopPath = filepath.Join(pkg.TempDir, fmt.Sprintf("loop.%d", pt.MutestID))
+			_ = os.Remove(loopPath)
+		}
+	}
+	cmd.Env = append(os.Environ(),
+		fmt.Sprintf("MUTEST_ID=%d", pt.MutestID),
+		"MUTEST_PKG="+pkg.ImportPath,
+		"MUTEST_HIT_FILE=",
+		"MUTEST_HIT_PKG=",
+		fmt.Sprintf("MUTEST_LOOP_BOUND=%d", loopBound),
+		fmt.Sprintf("MUTEST_PKG_LOOP_BOUND=%d", pkgLoopBound),
+		"MUTEST_LOOP_FILE="+loopPath,
+	)
 	output, err := process.CombinedOutput(cmd, 64<<10)
+
+	loopDetected := false
+	if loopPath != "" {
+		if _, serr := os.Stat(loopPath); serr == nil {
+			loopDetected = true
+		}
+		_ = os.Remove(loopPath)
+	}
 
 	// Order matters: a canceled run and a timed-out run both kill the process
 	// (yielding an *exec.ExitError), so they must be classified before the
 	// ExitError case, otherwise they would be misreported as KILLED.
 	canceled := ctx.Err() != nil // parent (e.g. SIGINT) cancellation, not the per-mutant timeout
-	timedOut := !canceled && errors.Is(testCtx.Err(), context.DeadlineExceeded)
+	timedOut := !canceled && (loopDetected || errors.Is(testCtx.Err(), context.DeadlineExceeded))
 
 	r.Duration = time.Since(start)
 	r.Output = string(output)
 	r.TimedOut = timedOut
 	r.Canceled = canceled
+	if loopDetected && !canceled {
+		if r.Output == "" {
+			r.Output = "mutest: infinite loop detected"
+		} else {
+			r.Output += "\nmutest: infinite loop detected"
+		}
+	}
 	var exitErr *exec.ExitError
 	switch {
 	case canceled:
@@ -352,4 +393,20 @@ func testMutantRuntime(ctx context.Context, pkg *engine.InstrumentedPackage, r R
 		r.Err = err // fork failure, missing binary, etc.: ERROR, not KILLED
 	}
 	return r
+}
+
+const maxPackageCallBound uint64 = 1 << 50
+
+// packageCallBound returns the saturated sum of baseline call bounds across all
+// mutation sites in a package.
+func packageCallBound(baseline map[int]engine.BaselineHit) uint64 {
+	var total uint64
+	for _, h := range baseline {
+		// Equivalent saturation clamp at maxPackageCallBound (both > and >= yield maxPackageCallBound).
+		if h.CallBound >= maxPackageCallBound || total >= maxPackageCallBound-h.CallBound { //mutest:skip
+			return maxPackageCallBound
+		}
+		total += h.CallBound
+	}
+	return total
 }

@@ -249,3 +249,102 @@ func TestRunInstrumented_BoundaryShortcutAndReasons(t *testing.T) {
 		}
 	})
 }
+
+func TestPackageCallBoundSaturation(t *testing.T) {
+	if got := packageCallBound(nil); got != 0 {
+		t.Errorf("nil baseline: got %d, want 0", got)
+	}
+	if got := packageCallBound(map[int]engine.BaselineHit{
+		1: {CallBound: 16},
+		2: {CallBound: 32},
+	}); got != 48 {
+		t.Errorf("normal sum: got %d, want 48", got)
+	}
+	if got := packageCallBound(map[int]engine.BaselineHit{
+		1: {CallBound: maxPackageCallBound},
+		2: {CallBound: 1},
+	}); got != maxPackageCallBound {
+		t.Errorf("exact max element saturation: got %d, want %d", got, maxPackageCallBound)
+	}
+	if got := packageCallBound(map[int]engine.BaselineHit{
+		1: {CallBound: maxPackageCallBound - 10},
+		2: {CallBound: 10},
+	}); got != maxPackageCallBound {
+		t.Errorf("sum reaching exact max saturation: got %d, want %d", got, maxPackageCallBound)
+	}
+}
+
+func TestRunInstrumented_LoopSentinelClassification(t *testing.T) {
+	t.Run("sentinel_written_marks_timeout_with_and_without_output", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			logLine string
+			wantOut string
+		}{
+			{"empty_output", "", "mutest: infinite loop detected"},
+			{"non_empty_output", "partial log", "partial log\n\nmutest: infinite loop detected"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("MUTEST_STUB", "loop")
+				t.Setenv("MUTEST_STUB_LOG", tc.logLine)
+				pkg := &engine.InstrumentedPackage{
+					ImportPath: "example.com/loopstub",
+					BinaryPath: stubBin,
+					TempDir:    t.TempDir(),
+					Reached:    map[int]bool{1: true},
+					Baseline: map[int]engine.BaselineHit{
+						1: {Reached: true, BoundaryHit: true, CallBound: 16},
+					},
+					Mutations: []mutator.MutationPoint{
+						{MutestID: 1, File: "/x/lib.go", Line: 1, Original: token.GTR, Mutated: token.GEQ},
+					},
+				}
+				s, _ := runPkgs(t, context.Background(), Config{Workers: 1, Timeout: 5 * time.Second}, pkg)
+				if s.TimedOut != 1 || !s.Results[0].TimedOut || s.Results[0].Killed {
+					t.Fatalf("expected TimedOut=1, got %+v", s.Results[0])
+				}
+				if s.Results[0].Output != tc.wantOut {
+					t.Errorf("Output = %q, want %q", s.Results[0].Output, tc.wantOut)
+				}
+			})
+		}
+	})
+
+	t.Run("no_loop_sentinel_when_callbound_zero_or_tempdir_empty", func(t *testing.T) {
+		t.Setenv("MUTEST_STUB", "loop")
+		for _, tc := range []struct {
+			name string
+			pkg  *engine.InstrumentedPackage
+		}{
+			{
+				name: "zero_call_bound",
+				pkg: &engine.InstrumentedPackage{
+					ImportPath: "example.com/zero",
+					BinaryPath: stubBin,
+					TempDir:    t.TempDir(),
+					Reached:    map[int]bool{1: true},
+					Baseline:   map[int]engine.BaselineHit{1: {Reached: true, BoundaryHit: true, CallBound: 0}},
+					Mutations:  []mutator.MutationPoint{{MutestID: 1, File: "/x/lib.go", Line: 1, Original: token.GTR, Mutated: token.GEQ}},
+				},
+			},
+			{
+				name: "empty_temp_dir",
+				pkg: &engine.InstrumentedPackage{
+					ImportPath: "example.com/notmp",
+					BinaryPath: stubBin,
+					TempDir:    "",
+					Reached:    map[int]bool{1: true},
+					Baseline:   map[int]engine.BaselineHit{1: {Reached: true, BoundaryHit: true, CallBound: 16}},
+					Mutations:  []mutator.MutationPoint{{MutestID: 1, File: "/x/lib.go", Line: 1, Original: token.GTR, Mutated: token.GEQ}},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s, _ := runPkgs(t, context.Background(), Config{Workers: 1, Timeout: 5 * time.Second}, tc.pkg)
+				if s.TimedOut != 0 || s.Survived != 1 {
+					t.Fatalf("expected Survived=1 TimedOut=0, got %+v", s)
+				}
+			})
+		}
+	})
+}
