@@ -199,3 +199,29 @@ func TestGenerateRuntimeForPackage_ScopingGuard(t *testing.T) {
 		t.Errorf("scoped runtime should pin importPath, got:\n%s", scoped)
 	}
 }
+
+func TestReadCallBound(t *testing.T) {
+	// No call exponent bytes -> minimum bound 2.
+	if got := readCallBound(make([]byte, BaselineCallExpOffset)); got != 2 {
+		t.Errorf("no exponent bytes: got %d, want 2", got)
+	}
+	// Truncated slot with 2 exponent bytes (exp 0 and exp 1 set -> bound 4).
+	shortSlot := make([]byte, BaselineCallExpOffset+2)
+	shortSlot[BaselineCallExpOffset+0] = 1
+	shortSlot[BaselineCallExpOffset+1] = 1
+	if got := readCallBound(shortSlot); got != 4 {
+		t.Errorf("exp 1 set: got %d, want 4", got)
+	}
+	// Full slot with exp 3 set -> bound 16.
+	fullSlot := make([]byte, BaselineSlotSize)
+	fullSlot[BaselineCallExpOffset+3] = 1
+	if got := readCallBound(fullSlot); got != 16 {
+		t.Errorf("exp 3 set: got %d, want 16", got)
+	}
+	// Exact max exponent 49 -> bound 1<<50.
+	maxSlot := make([]byte, BaselineSlotSize)
+	maxSlot[BaselineCallExpOffset+BaselineCallExpCount-1] = 1
+	if got := readCallBound(maxSlot); got != uint64(1)<<50 {
+		t.Errorf("exp 49 set: got %d, want %d", got, uint64(1)<<50)
+	}
+}

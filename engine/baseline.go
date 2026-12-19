@@ -11,13 +11,19 @@ const (
 	// BaselinePoisonOffset is the header byte offset set to non-zero on I/O write failure.
 	BaselinePoisonOffset = 4
 	// BaselineSlotSize is the fixed byte size reserved per 1-based MutestID in v2 baseline files.
-	BaselineSlotSize = 128
+	BaselineSlotSize = 192
 	// BaselineSampleOffset is the byte offset within a slot where formatted operand samples start.
 	// Bytes 0..7 of each slot are dedicated write-once monotonic flag bytes so concurrent
 	// goroutines or TestHelperProcess child processes flushing samples never overwrite flags.
 	BaselineSampleOffset = 8
 	// BaselineMaxSampleLen is the maximum byte length of each formatted operand sample in a slot.
 	BaselineMaxSampleLen = 28
+	// BaselineCallExpOffset is the byte offset within a slot where 50 write-once power-of-2
+	// call-count exponent markers (k = 0..49 for 2^k observed calls) are stored.
+	BaselineCallExpOffset = 128
+	// BaselineCallExpCount is the number of power-of-2 exponent buckets per slot (0..49),
+	// capping CallBound at 2^50 so downstream multipliers never overflow uint64.
+	BaselineCallExpCount = 50
 
 	baselineMagicV1 = 1
 	baselineMagicV2 = 2
@@ -41,6 +47,7 @@ type BaselineHit struct {
 	SawGT       bool   // ordered comparison observed a > b
 	VaryLHS     bool   // ordered comparison observed >= 2 distinct LHS values
 	VaryRHS     bool   // ordered comparison observed >= 2 distinct RHS values
+	CallBound   uint64 // strict power-of-2 upper bound on total baseline executions of this site
 	LTA         string // formatted LHS of closest observed a < b sample
 	LTB         string // formatted RHS of closest observed a < b sample
 	GTA         string // formatted LHS of closest observed a > b sample
@@ -92,6 +99,7 @@ func ParseBaselineHits(data []byte) (map[int]bool, map[int]BaselineHit) {
 			SawGT:       slotFlag(slot, baselineSlotByteGT),
 			VaryLHS:     slotFlag(slot, baselineSlotByteVaryLHS),
 			VaryRHS:     slotFlag(slot, baselineSlotByteVaryRHS),
+			CallBound:   readCallBound(slot),
 			LTA:         readSlotString(slot, BaselineSampleOffset),
 			LTB:         readSlotString(slot, BaselineSampleOffset+29),
 			GTA:         readSlotString(slot, BaselineSampleOffset+58),
@@ -105,6 +113,18 @@ func ParseBaselineHits(data []byte) (map[int]bool, map[int]BaselineHit) {
 
 func slotFlag(slot []byte, idx int) bool {
 	return idx < len(slot) && slot[idx] != 0
+}
+
+func readCallBound(slot []byte) uint64 {
+	var bound uint64 = 2
+	limit := min(len(slot), BaselineCallExpOffset+BaselineCallExpCount)
+	for pos := BaselineCallExpOffset; pos < limit; pos++ {
+		if slot[pos] != 0 {
+			exp := pos - BaselineCallExpOffset
+			bound = uint64(1) << (exp + 1)
+		}
+	}
+	return bound
 }
 
 func readSlotString(slot []byte, pos int) string {

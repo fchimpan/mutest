@@ -60,6 +60,15 @@ func main() {
 			os.Exit(1)
 		}
 		os.Exit(0)
+	case "loop":
+		if os.Getenv("MUTEST_STUB_LOG") != "" {
+			fmt.Fprintln(os.Stdout, os.Getenv("MUTEST_STUB_LOG"))
+		}
+		if lf := os.Getenv("MUTEST_LOOP_FILE"); lf != "" {
+			_ = os.WriteFile(lf, []byte{1}, 0600)
+			os.Exit(86)
+		}
+		os.Exit(0)
 	default:
 		os.Exit(0)
 	}
