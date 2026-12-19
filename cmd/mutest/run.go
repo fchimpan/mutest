@@ -77,6 +77,7 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	tagsFlag := fs.String("tags", "", "comma-separated build tags to pass to go list and go test")
 	shortFlag := fs.Bool("short", false, "pass -test.short to test binaries")
 	jsonOutput := fs.Bool("json", false, "emit results as JSON")
+	cover := fs.Bool("cover", false, "report boundary coverage without testing mutants")
 	dryRun := fs.Bool("dry-run", false, "discover mutations without running tests")
 	threshold := fs.Float64("threshold", 0, "minimum kill rate percentage (0-100); exit 1 if below (0 = any survived mutant fails)")
 	skipErrPropagation := fs.Bool("skip-err-propagation", true, "skip simple error propagation patterns (if err != nil { return err })")
@@ -89,7 +90,11 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	timeoutExplicit := false
+	thresholdExplicit := false
 	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "threshold" {
+			thresholdExplicit = true
+		}
 		if f.Name == "timeout" {
 			timeoutExplicit = true
 		}
@@ -122,6 +127,8 @@ func Run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		Short:              *shortFlag,
 		JSON:               *jsonOutput,
 		DryRun:             *dryRun,
+		Cover:              *cover,
+		ThresholdExplicit:  thresholdExplicit,
 		Threshold:          *threshold,
 		SkipErrPropagation: *skipErrPropagation,
 		Diff:               *diffBase,
@@ -154,9 +161,11 @@ func run(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) (retE
 		return fmt.Errorf("%w: %w", ErrInvalidConfig, err)
 	}
 
-	eng := engine.New(cfg.Patterns, &mutator.ComparisonMutator{}, &mutator.EqualityMutator{
-		SkipErrPropagation: cfg.SkipErrPropagation,
-	})
+	mutators := []mutator.Mutator{&mutator.ComparisonMutator{}}
+	if !cfg.Cover {
+		mutators = append(mutators, &mutator.EqualityMutator{SkipErrPropagation: cfg.SkipErrPropagation})
+	}
+	eng := engine.New(cfg.Patterns, mutators...)
 	eng.SetBuildTags(cfg.Tags)
 
 	points, err := eng.DiscoverAllContext(ctx)
@@ -191,6 +200,10 @@ func run(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) (retE
 	}
 
 	if len(points) == 0 {
+		if cfg.Cover {
+			rep.Coverage(&runner.CoverageSummary{})
+			return nil
+		}
 		rep.NoMutationPoints()
 		return nil
 	}
@@ -213,7 +226,11 @@ func run(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) (retE
 	// survive. Surface this so the survived count is not mysterious.
 	for _, pkg := range pkgs {
 		if pkg.NoTests {
-			fmt.Fprintf(rep.Info(), "mutest: package %s has no test files (%d mutants will survive)\n", pkg.ImportPath, len(pkg.Mutations))
+			if cfg.Cover {
+				fmt.Fprintf(rep.Info(), "mutest: package %s has no test files\n", pkg.ImportPath)
+			} else {
+				fmt.Fprintf(rep.Info(), "mutest: package %s has no test files (%d mutants will survive)\n", pkg.ImportPath, len(pkg.Mutations))
+			}
 		}
 	}
 
@@ -230,6 +247,15 @@ func run(ctx context.Context, cfg config.Config, stdout, stderr io.Writer) (retE
 	fmt.Fprintf(rep.Info(), "mutest: verifying baseline (tests must pass without mutations)...\n")
 	if err := runner.VerifyBaseline(ctx, pkgs, runCfg); err != nil {
 		return baselineErr(ctx, err)
+	}
+
+	if cfg.Cover {
+		summary, err := runner.CollectCoverage(pkgs)
+		if err != nil {
+			return err
+		}
+		rep.Coverage(summary)
+		return nil
 	}
 
 	fmt.Fprintf(rep.Info(), "mutest: testing with %d workers, %s timeout per mutant\n\n", cfg.Workers, cfg.Timeout)

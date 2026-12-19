@@ -5,45 +5,38 @@
 [![Go Version](https://img.shields.io/badge/Go-%3E%3D1.24-00ADD8?logo=go)](https://go.dev/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A mutation testing tool for Go. By default, mutest focuses on boundary-value and equality operators. This keeps the mutant count low and execution fast.
+**Would your Go tests catch a change from `>=` to `>`?**
 
-```
-$ mutest ./...
---- KILLED: calc.go:13:11  > to >= (0.63s)
---- SURVIVED: calc.go:5:12  >= to > (0.00s) [boundary not tested]
+Suppose `IsAdult` returns `age >= 18`. Tests for ages 10 and 25 exercise both outcomes and can reach 100% statement coverage. Both tests still pass if you drop the `=`.
+
+```console
+$ mutest -cover .
+...
+adult.go:4:13: boundary_miss: boundary age == 18 was never tested (saw age = 10, 25)
+Boundary coverage: 0.0% (0/1)
+
+$ mutest .
+...
+--- SURVIVED: adult.go:4:13  >= to > (0.00s) [boundary not tested]
         Hint: boundary age == 18 was never tested (saw age = 10, 25)
-
-Killed: 1  Survived: 3  Score: 25.0%  Duration: 633ms
 ```
 
----
+Add a test that expects `IsAdult(18)` to return `true`. Run `mutest -cover .` to check that the test reaches the boundary. Run `mutest .` to check that the test catches the change.
 
-## What is Mutation Testing?
+## How mutest checks your tests
 
-Mutation testing evaluates the quality of your test suite by introducing small changes (**mutations**) to your source code and checking whether your tests detect them.
+mutest changes one comparison at a time in a test binary. It builds each package once and leaves your source files untouched.
 
-| Term | Meaning |
-|------|---------|
-| **Mutant** | A copy of your code with a single deliberate change (e.g., `>` replaced with `>=`) |
-| **Killed** | A test failed after the mutation was applied — your tests caught the bug |
-| **Survived** | All tests still passed after the mutation — **your tests have a gap** |
-| **Timeout** | The mutation caused tests to hang or exceed the time limit — treated as detected |
-| **Mutation Score** | `(Killed + Timeout) / (Killed + Timeout + Survived)` — higher is better |
+| Original | Replacement | When the result changes |
+|---|---|---|
+| `>`, `>=`, `<`, `<=` | Add or remove `=` | The operands are equal |
+| `==`, `!=` | Swap `==` and `!=` | Every time the comparison runs |
 
-A high mutation score means your tests are good at catching real bugs. Survived mutants point you to exact lines where adding a boundary or equality test would improve coverage.
-
----
-
-## Why mutest?
-
-Mutation testing tools that mutate everything — arithmetic, logic, assignments, returns — generate thousands of mutants and take a long time to run. mutest takes a different approach: **focus on the operators that matter most and run fast.**
-
-Relational Operator Replacement (ROR) — mutating `>`, `>=`, `<`, `<=`, `==`, `!=` — is a well-studied subset of mutation operators known to be effective for fault detection. By limiting scope to ROR, mutest keeps the mutant count small enough to finish in seconds.
-
----
+A change **survives** when the tests still pass. Check whether the missing case matters to callers. Some changes produce the same observable behavior for every input.
 
 ## Features
 
+- [Boundary coverage](#boundary-coverage) with `-cover` reports which comparisons reached equality in a single baseline run per target package.
 - **Fast** — One build per package, all mutants activated at runtime. Unreached comparisons and ordered comparisons whose `a == b` boundary was never hit during baseline are diagnosed immediately without spawning extra test processes
 - **Actionable boundary diagnostics** — Automatically classifies every surviving mutant (`[uncovered]`, `[boundary not tested]`, `[weak assertion or equivalent]`, `[no test files]`) and shows concrete runtime operand hints (e.g., `boundary age == 18 was never tested (saw age = 10, 25)`)
 - **Parallel execution** — Worker pool bounded by CPU cores
@@ -75,6 +68,9 @@ The **target module** — the code you run mutest against — must declare `go 1
 ## Quick Start
 
 ```bash
+# Find missing boundary cases without running mutants
+mutest -cover ./...
+
 # Run against all packages (like go test ./...)
 mutest ./...
 
@@ -104,6 +100,27 @@ mutest -json ./...
 ```
 
 ---
+
+## Boundary coverage
+
+```bash
+mutest -cover ./...
+mutest -cover -diff origin/main ./...
+mutest -cover -run TestIsAdult -json .
+```
+
+For each selected `<`, `<=`, `>`, or `>=` comparison, mutest records whether the two operands were ever equal. Each source location counts once, regardless of how many times it ran. The usual [skip rules](#skipped-mutations) apply. The denominator excludes `==` and `!=`.
+
+| Status | What happened during the baseline |
+|---|---|
+| `covered` | The operands were equal at least once. |
+| `boundary_miss` | The comparison ran, but the operands never matched. |
+| `uncovered` | The comparison never ran. |
+| `no_tests` | The package has no test files. |
+
+Boundary coverage is `100 × covered / total` across all selected packages. All four statuses count toward the total. Text output lists misses and shows `n/a` when there are no eligible comparisons.
+
+The command stops after the baseline. Missing boundaries alone leave the exit code at 0. A failed baseline still fails the command. Packages without eligible comparisons are skipped. You cannot combine `-cover` with `-dry-run` or `-threshold`.
 
 ## Example Output
 
@@ -146,13 +163,13 @@ Survived mutants (test gaps):
 
 | Status | What it means |
 |--------|---------------|
-| **KILLED** | Your tests caught the mutation — the boundary is well-tested |
+| **KILLED** | The test process failed with the mutation active. Check for panics as well as assertion failures. |
 | **TIMEOUT** | The mutation caused tests to hang — counted as detected |
-| **SURVIVED** | Your tests missed it — **a real test gap you should fix** |
+| **SURVIVED** | The tests did not detect the change. Review the diagnosis before adding a test. |
 | **ERROR** | Infrastructure failure, e.g. the test binary could not be run (not counted in the score) |
 | **CANCELED** | The run was interrupted before this mutant was tested (not counted in the score) |
 
-**Mutation Score** = (Killed + Timeout) / (Killed + Timeout + Survived). Higher is better.
+**Mutation Score** = (Killed + Timeout) / (Killed + Timeout + Survived). This score measures detection of the selected mutations.
 
 > **Note:** Mutations that cause a panic (e.g., index out of bounds) are counted as **KILLED**. Go's exit code does not distinguish panics from test assertion failures, so mutest treats both as detected mutations.
 
@@ -205,7 +222,7 @@ same result when `a == b`. Review such sites and use `//mutest:skip` when approp
 
 | Code | Meaning |
 |------|---------|
-| `0` | All mutants killed (or kill rate meets `-threshold`) |
+| `0` | Coverage report completed, dry run completed, no eligible points, or all mutants killed (or kill rate meets `-threshold`) |
 | `1` | Surviving mutants detected, kill rate below `-threshold`, a mutant errored, the baseline failed (tests fail without any mutation), or the run was interrupted |
 | `2` | Fatal error (e.g., project parse failure) |
 
@@ -222,7 +239,8 @@ Positional arguments are package patterns (default: `./...`), following the same
 | Flag | Default | Description |
 |------|---------|-------------|
 | `-v` | `false` | Show test output for each mutant |
-| `-json` | `false` | Emit results as JSON (NDJSON when combined with `-v`) |
+| `-cover` | `false` | Report boundary coverage and stop after the baseline |
+| `-json` | `false` | Emit JSON. In mutation mode, add `-v` for NDJSON. |
 | `-diff` | | Only mutate lines changed relative to this git ref (e.g., `origin/main`) |
 | `-dry-run` | `false` | Discover mutations without running tests |
 | `-run` | | Regexp to pass to `go test -run` |
@@ -236,26 +254,33 @@ Positional arguments are package patterns (default: `./...`), following the same
 
 ### JSON Output
 
-The `-json` flag produces machine-readable output suitable for CI pipelines and AI agents.
+With `-json`, mutest sends progress messages to stderr. Choose the stdout format that fits your workflow.
 
-**Summary mode** (`-json`): Emits a single JSON object with all results:
+| Command | Output |
+|---|---|
+| `mutest -json` | A mutation summary with a `results` array |
+| `mutest -json -v` | One JSON line per mutant, then a summary with `results: null` for a nonempty run |
+| `mutest -cover -json` | One object with `total`, `covered`, `boundary_coverage`, and `results`, even with `-v` |
+| `mutest -dry-run -json` | An array of discovered points without runtime observations |
 
-```bash
-$ mutest -json ./...
-{"total":4,"killed":1,"timed_out":0,"survived":3,"errors":0,"kill_rate":25,"duration":"633ms","results":[...]}
+In coverage mode, `boundary_coverage` is a percentage. An empty selection produces `{"total":0,"covered":0,"boundary_coverage":null,"results":[]}`.
+
+Coverage results and ordered mutation results share a `boundary` object. In mutation mode, `status` describes the mutant, while `boundary.status` describes the baseline. A covered boundary can still survive if the test ignores the result. Mutation results omit `boundary` for equality operators and when the observation is unavailable.
+
+For the age example, inspect the first comparison with `mutest -cover -json . | jq '.results[0].boundary'`.
+
+```json
+{
+  "status": "boundary_miss",
+  "hint": "boundary age == 18 was never tested (saw age = 10, 25)",
+  "lhs": "age",
+  "rhs": "18",
+  "less": {"lhs": "10", "rhs": "18"},
+  "greater": {"lhs": "25", "rhs": "18"}
+}
 ```
 
-**Streaming mode** (`-json -v`): Emits one NDJSON line per mutant as results arrive, followed by a summary line:
-
-```bash
-$ mutest -json -v ./...
-{"status":"killed","file":"calc.go","line":13,"column":11,"original":">","mutated":">=","desc":"> to >=","duration":"632ms"}
-{"status":"survived","reason":"boundary_miss","hint":"boundary age == 18 was never tested (saw age = 10, 25)","file":"calc.go","line":5,"column":12,"original":">=","mutated":">","desc":">= to >","source":"return age >= 18","duration":"0s"}
-...
-{"total":4,"killed":1,"timed_out":0,"survived":3,"errors":0,"kill_rate":25,"duration":"633ms","results":null}
-```
-
-When `-json` is active, informational messages are sent to stderr to keep stdout machine-parseable.
+The outer `lhs` and `rhs` are source expressions. For a missed boundary, `less` and `greater` each contain one available sample from that side of the comparison. Values are formatted strings and may be truncated. Review sample data before sharing reports.
 
 ### Diff Mode
 
@@ -304,7 +329,7 @@ Survived mutants (test gaps):
       Hint: boundary retries == maxRetries (3) was never tested (saw retries = 0, 2)
 ```
 
-Combine with `-threshold 100` to require all changed comparisons to be covered:
+Combine with `-threshold 100` to require detection of every selected mutation:
 
 ```bash
 mutest -diff origin/main -threshold 100 ./...
@@ -404,7 +429,7 @@ $ mutest -dry-run -json ./...
 4. **Build** — Compile one test binary per package with all mutations embedded
 5. **Verify baseline** — Run each test binary once with **no** mutation active, recording which mutation IDs were reached, per-site execution count bounds, whether ordered comparisons ever hit `a == b` (plus closest observed `<` and `>` operand samples), and how long the suite took. Baseline telemetry is scoped per package, merges monotonically across `os.Args[0]` helper subprocesses, and falls back to full execution if any write error occurs. If any package's tests fail without a mutation, mutest aborts (a broken or flaky suite would otherwise make every mutant a false KILLED)
 6. **Test** — Mutants never reached during the baseline run (`uncovered`) and ordered comparisons whose `a == b` boundary was never hit (`boundary_miss` — mathematically guaranteed across all Go ordered types, including `NaN` and `±0.0`, to evaluate identically when `a != b`) are immediately reported `SURVIVED` without spawning a test process. Remaining mutants run the pre-built binary once per mutation with `MUTEST_ID=N`, in a worker pool that runs packages in parallel and mutants within a package sequentially to avoid shared fixture conflicts. Runaway infinite loops (mutations whose execution count explodes far beyond the measured baseline bound while spinning) are detected in-process and aborted within milliseconds as `TIMEOUT` rather than waiting for the full timeout ceiling. Unless `-timeout` is explicitly passed, per-package timeouts scale automatically from the measured baseline duration (`max(2s, 5×baseline + 1s)`, capped at `30s`) as a backstop for blocking hangs. Each binary runs with its package directory as the working directory, so `testdata` relative paths resolve
-7. **Judge** — `exit 0` = survived (test gap), `exit != 0` = killed (caught), timeout = detected (hung)
+7. **Judge** — `exit 0` = survived, `exit != 0` = killed (caught), timeout = detected (hung)
 
 Thresholds use the unrounded kill rate. Captured build/test output retains at most the last 64 KiB per process, with a truncation marker when needed. Timeouts cancel the test process tree on Unix and Windows.
 
