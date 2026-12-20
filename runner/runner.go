@@ -364,19 +364,15 @@ func testMutantRuntime(ctx context.Context, pkg *engine.InstrumentedPackage, r R
 	if flipPath != "" {
 		if err == nil && ctx.Err() == nil && !loopDetected {
 			if flipData, ferr := os.ReadFile(flipPath); ferr == nil {
-				recs := engine.ParseFlipRecords(flipData)
-				if len(recs) > 0 {
-					flips = make([]Flip, len(recs))
-					for i, rec := range recs {
-						flips[i] = Flip{
-							Test:     rec.Test,
-							File:     rec.File,
-							Line:     rec.Line,
-							Original: rec.Original,
-							Mutated:  rec.Mutated,
-							Value:    rec.Value,
-						}
-					}
+				for _, rec := range engine.ParseFlipRecords(flipData) {
+					flips = append(flips, Flip{
+						Test:     rec.Test,
+						File:     rec.File,
+						Line:     rec.Line,
+						Original: rec.Original,
+						Mutated:  rec.Mutated,
+						Value:    rec.Value,
+					})
 				}
 			}
 		}

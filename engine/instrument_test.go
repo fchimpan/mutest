@@ -545,3 +545,53 @@ func TestBuildTestBinary_GOPATHAdHocDirectory(t *testing.T) {
 		}
 	}
 }
+
+func TestInstrumentFile_ConstantOrderedAndHelperFlipDirection(t *testing.T) {
+	src := []byte(`package repro
+
+const k = 4
+
+func ConstCmp() (bool, bool, bool, bool) {
+	return k > 4, k >= 4, k < 4, k <= 4
+}
+`)
+	points := []mutator.MutationPoint{
+		{File: "repro.go", Package: "repro", NodeID: 0, Original: token.GTR, Mutated: token.GEQ, MutestID: 1, Constant: true},
+		{File: "repro.go", Package: "repro", NodeID: 1, Original: token.GEQ, Mutated: token.GTR, MutestID: 2, Constant: true},
+		{File: "repro.go", Package: "repro", NodeID: 2, Original: token.LSS, Mutated: token.LEQ, MutestID: 3, Constant: true},
+		{File: "repro.go", Package: "repro", NodeID: 3, Original: token.LEQ, Mutated: token.LSS, MutestID: 4, Constant: true},
+	}
+	out, _, err := instrumentFile(src, "repro.go", points)
+	if err != nil {
+		t.Fatalf("instrumentFile: %v", err)
+	}
+	mustParseInstrumented(t, out)
+	got := string(out)
+	for _, want := range []string{
+		"_mutest_on_const(1, (k) == (4), 0)",
+		"_mutest_on_const(2, (k) == (4), 1)",
+		"_mutest_on_const(3, (k) == (4), 0)",
+		"_mutest_on_const(4, (k) == (4), 1)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in instrumented output:\n%s", want, got)
+		}
+	}
+
+	rt := string(generateRuntime("repro", []helperSpec{
+		{ID: 1, Original: token.GTR, Mutated: token.GEQ},
+		{ID: 2, Original: token.GEQ, Mutated: token.GTR},
+		{ID: 3, Original: token.LSS, Mutated: token.LEQ},
+		{ID: 4, Original: token.LEQ, Mutated: token.LSS},
+	}))
+	for _, want := range []string{
+		"func _mutest_cmp_1[T _mutest_ordered](a, b T) bool {\n\t_mutest_init()\n\tif _mutest_hit_file != nil {\n\t\t_mutest_record_cmp(1, a, b)\n\t} else if _mutest_active != 0 {\n\t\t_mutest_check_loop(1)\n\t}\n\tif _mutest_active == 1 {\n\t\tif a == b {\n\t\t\t_mutest_record_cmp_flip(false, a)\n\t\t}",
+		"func _mutest_cmp_2[T _mutest_ordered](a, b T) bool {\n\t_mutest_init()\n\tif _mutest_hit_file != nil {\n\t\t_mutest_record_cmp(2, a, b)\n\t} else if _mutest_active != 0 {\n\t\t_mutest_check_loop(2)\n\t}\n\tif _mutest_active == 2 {\n\t\tif a == b {\n\t\t\t_mutest_record_cmp_flip(true, a)\n\t\t}",
+		"func _mutest_cmp_3[T _mutest_ordered](a, b T) bool {\n\t_mutest_init()\n\tif _mutest_hit_file != nil {\n\t\t_mutest_record_cmp(3, a, b)\n\t} else if _mutest_active != 0 {\n\t\t_mutest_check_loop(3)\n\t}\n\tif _mutest_active == 3 {\n\t\tif a == b {\n\t\t\t_mutest_record_cmp_flip(false, a)\n\t\t}",
+		"func _mutest_cmp_4[T _mutest_ordered](a, b T) bool {\n\t_mutest_init()\n\tif _mutest_hit_file != nil {\n\t\t_mutest_record_cmp(4, a, b)\n\t} else if _mutest_active != 0 {\n\t\t_mutest_check_loop(4)\n\t}\n\tif _mutest_active == 4 {\n\t\tif a == b {\n\t\t\t_mutest_record_cmp_flip(true, a)\n\t\t}",
+	} {
+		if !strings.Contains(rt, want) {
+			t.Errorf("missing %q in generated runtime:\n%s", want, rt)
+		}
+	}
+}

@@ -248,6 +248,30 @@ func TestFormatWeakAssertionHint(t *testing.T) {
 			},
 			want: "comparison result flipped (true -> false), yet all tests still passed (missing assertion or equivalent mutant)",
 		},
+		{
+			name: "equality_line_zero_omits_file_location",
+			pt:   mutator.MutationPoint{Original: token.EQL, LHSExpr: "x", RHSExpr: "y"},
+			flips: []Flip{
+				{Test: "TestNoLine", File: "/repo/x_test.go", Line: 0, Original: true, Mutated: false},
+			},
+			want: "flipped in TestNoLine (true -> false), yet all tests still passed (missing assertion or equivalent mutant)",
+		},
+		{
+			name: "equality_file_location_without_test_name",
+			pt:   mutator.MutationPoint{Original: token.EQL, LHSExpr: "x", RHSExpr: "y"},
+			flips: []Flip{
+				{File: "/repo/x_test.go", Line: 15, Original: false, Mutated: true},
+			},
+			want: "flipped in x_test.go:15 (false -> true), yet all tests still passed (missing assertion or equivalent mutant)",
+		},
+		{
+			name: "ordered_constant_without_value_or_caller",
+			pt:   mutator.MutationPoint{Original: token.LEQ, LHSExpr: "c", RHSExpr: "4"},
+			flips: []Flip{
+				{Original: true, Mutated: false},
+			},
+			want: "boundary c == 4 was hit (true -> false), yet all tests still passed (missing assertion or equivalent mutant)",
+		},
 	}
 
 	for _, tc := range cases {

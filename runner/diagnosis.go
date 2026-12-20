@@ -190,17 +190,18 @@ func classifyBoundaryFlipValues(lhs, rhs string, flips []Flip) (sharedVal string
 			unique = append(unique, f.Value)
 		}
 	}
-	if len(unique) == 1 {
+	switch len(unique) {
+	case 0:
+		return "", false
+	case 1:
 		v := unique[0]
 		if !sameLiteralValue(lhs, v) && !sameLiteralValue(rhs, v) {
 			return v, false
 		}
 		return "", false
-	}
-	if len(unique) > 1 {
+	default:
 		return "", true
 	}
-	return "", false
 }
 
 func formatFlipSites(flips []Flip, includeVal bool) (string, bool) {

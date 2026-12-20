@@ -207,6 +207,17 @@ type mutTarget struct {
 func (t *mutTarget) fullStart() int { return t.xStart }
 func (t *mutTarget) fullEnd() int   { return t.yEnd }
 
+// isInclusiveOrdered reports whether tok is an ordered comparison that
+// evaluates to true when its operands are equal (>= or <=).
+func isInclusiveOrdered(tok token.Token) bool {
+	switch tok {
+	case token.GEQ, token.LEQ:
+		return true
+	default:
+		return false
+	}
+}
+
 // instrumentFile replaces mutation target expressions with instrumented forms.
 // Nested binary expressions (e.g., `(a > b) == flag`) are handled by building
 // replacement text bottom-up: inner replacements are embedded in outer ones.
@@ -301,7 +312,7 @@ func instrumentFile(src []byte, filePath string, points []mutator.MutationPoint)
 			// Keep arbitrary-precision constant operands in their original context
 			// while still recording whether the constant boundary LHS == RHS holds.
 			origEq := 0
-			if pt.Original == token.GEQ || pt.Original == token.LEQ {
+			if isInclusiveOrdered(pt.Original) {
 				origEq = 1
 			}
 			callExpr = fmt.Sprintf("((%s %s %s) != _mutest_on_const(%d, (%s) == (%s), %d))", lhs, pt.Original.String(), rhs, pt.MutestID, lhs, rhs, origEq)
@@ -938,7 +949,7 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 		b.WriteString("}\n")
 	}
 	for _, h := range helpers {
-		origAtEq := h.Original == token.GEQ || h.Original == token.LEQ
+		origAtEq := isInclusiveOrdered(h.Original)
 		b.WriteString("\n")
 		fmt.Fprintf(&b, "func _mutest_cmp_%d[T _mutest_ordered](a, b T) bool {\n", h.ID)
 		b.WriteString("\t_mutest_init()\n")

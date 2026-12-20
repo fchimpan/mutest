@@ -88,14 +88,11 @@ func ToJSONResult(r runner.Result, rpc *RelPathCache) JSONResult {
 	} else if status == "survived" {
 		jr.Reason = string(r.Reason)
 		jr.Hint = r.Hint
-		if len(r.Flips) > 0 {
-			jr.Flips = make([]runner.Flip, len(r.Flips))
-			for i, f := range r.Flips {
-				if f.File != "" {
-					f.File = rpc.Get(f.File)
-				}
-				jr.Flips[i] = f
+		for _, f := range r.Flips {
+			if f.File != "" {
+				f.File = rpc.Get(f.File)
 			}
+			jr.Flips = append(jr.Flips, f)
 		}
 	}
 	return jr
