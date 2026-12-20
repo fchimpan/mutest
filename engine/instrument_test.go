@@ -61,7 +61,7 @@ func Foo(a, b int, flag bool) bool {
 
 	// Both mutations should be instrumented, the inner > call nested inside
 	// the outer == flip.
-	if !strings.Contains(result, "(((_mutest_cmp_1(a, b) != (0 == 1))) == flag) != _mutest_on(2)") {
+	if !strings.Contains(result, "(_mutest_eq(2, ((_mutest_cmp_1(a, b) != (0 == 1))) == flag) != (0 == 1))") {
 		t.Errorf("expected inner > call nested in outer == flip, got:\n%s", result)
 	}
 
@@ -120,7 +120,7 @@ func Bar(x, y *int) bool {
 	mustParseInstrumented(t, out)
 
 	// All three flips should be present, each ID bound to its own site.
-	want := "(((x != nil) != _mutest_on(1)) == ((y != nil) != _mutest_on(3))) != _mutest_on(2)"
+	want := "(_mutest_eq(2, ((_mutest_eq(1, x != nil) != (0 == 1))) == ((_mutest_eq(3, y != nil) != (0 == 1)))) != (0 == 1))"
 	if !strings.Contains(result, want) {
 		t.Errorf("expected %s, got:\n%s", want, result)
 	}
@@ -179,7 +179,7 @@ func Baz(a, b int, flag, expected bool) bool {
 	mustParseInstrumented(t, out)
 
 	// All three mutations should be present, nested innermost to outermost.
-	want := "(((((_mutest_cmp_1(a, b) != (0 == 1))) == flag) != _mutest_on(2)) != expected) != _mutest_on(3)"
+	want := "(_mutest_eq(3, ((_mutest_eq(2, ((_mutest_cmp_1(a, b) != (0 == 1))) == flag) != (0 == 1))) != expected) != (0 == 1))"
 	if !strings.Contains(result, want) {
 		t.Errorf("expected %s, got:\n%s", want, result)
 	}
@@ -226,7 +226,7 @@ func IsAbort(r any) bool {
 	if strings.Contains(result, "_mutest_eq_") {
 		t.Errorf("equality must not use a generic helper (breaks mixed-type inference), got:\n%s", result)
 	}
-	if !strings.Contains(result, "(r == http.ErrAbortHandler) != _mutest_on(1)") {
+	if !strings.Contains(result, "(_mutest_eq(1, r == http.ErrAbortHandler) != (0 == 1))") {
 		t.Errorf("expected flip preserving the original comparison, got:\n%s", result)
 	}
 	if len(helpers) != 0 {
@@ -272,25 +272,25 @@ func Catch(sentinel any, f func()) (caught bool) {
 	result := string(out)
 	mustParseInstrumented(t, out)
 
-	if !strings.Contains(result, "if (recover() == sentinel) != _mutest_on(1) {") {
+	if !strings.Contains(result, "if (_mutest_eq(1, recover() == sentinel) != (0 == 1)) {") {
 		t.Errorf("expected recover() to stay in the deferred function's frame, got:\n%s", result)
 	}
 }
 
 // TestGenerateRuntime_MutationSwitch pins the two runtime properties call
-// sites depend on: _mutest_on must read MUTEST_ID via _mutest_init before
+// sites depend on: _mutest_eq must read MUTEST_ID via _mutest_init before
 // comparing, and cmp must not be imported without cmp helpers (an unused
 // import would fail the build of every equality-only package).
 func TestGenerateRuntime_MutationSwitch(t *testing.T) {
 	runtime := string(generateRuntime("repro", nil))
 
-	if !strings.Contains(runtime, "func _mutest_on(id int) bool {\n\t_mutest_init()\n\t_mutest_record_hit(id)\n\treturn _mutest_active == id\n}") {
-		t.Errorf("expected initializing _mutest_on, got:\n%s", runtime)
+	if !strings.Contains(runtime, "func _mutest_eq(id int, orig bool) bool {\n\t_mutest_init()\n\t_mutest_record_hit(id)\n\tif _mutest_active == id {") {
+		t.Errorf("expected initializing _mutest_eq, got:\n%s", runtime)
 	}
 	if !strings.Contains(runtime, "func init() {\n\t_mutest_init()\n}") {
 		t.Errorf("expected eager package init() calling _mutest_init(), got:\n%s", runtime)
 	}
-	for _, alias := range []string{`_mutest_os "os"`, `_mutest_strconv "strconv"`, `_mutest_sync "sync"`} {
+	for _, alias := range []string{`_mutest_os "os"`, `_mutest_runtime "runtime"`, `_mutest_strconv "strconv"`, `_mutest_sync "sync"`} {
 		if !strings.Contains(runtime, alias) {
 			t.Errorf("expected aliased import %s in runtime, got:\n%s", alias, runtime)
 		}
@@ -319,7 +319,7 @@ func Unparen(a, b int, flag bool) bool {
 		t.Fatalf("instrumentFile: %v", err)
 	}
 	mustParseInstrumented(t, out)
-	want := "((_mutest_cmp_1(a, b) != (0 == 1)) == flag) != _mutest_on(2)"
+	want := "(_mutest_eq(2, (_mutest_cmp_1(a, b) != (0 == 1)) == flag) != (0 == 1))"
 	if !strings.Contains(string(out), want) {
 		t.Errorf("expected %s, got:\n%s", want, string(out))
 	}
@@ -542,6 +542,56 @@ func TestBuildTestBinary_GOPATHAdHocDirectory(t *testing.T) {
 	for _, pkg := range pkgs {
 		if pkg.BinaryPath == "" {
 			t.Fatal("expected BinaryPath to be populated")
+		}
+	}
+}
+
+func TestInstrumentFile_ConstantOrderedAndHelperFlipDirection(t *testing.T) {
+	src := []byte(`package repro
+
+const k = 4
+
+func ConstCmp() (bool, bool, bool, bool) {
+	return k > 4, k >= 4, k < 4, k <= 4
+}
+`)
+	points := []mutator.MutationPoint{
+		{File: "repro.go", Package: "repro", NodeID: 0, Original: token.GTR, Mutated: token.GEQ, MutestID: 1, Constant: true},
+		{File: "repro.go", Package: "repro", NodeID: 1, Original: token.GEQ, Mutated: token.GTR, MutestID: 2, Constant: true},
+		{File: "repro.go", Package: "repro", NodeID: 2, Original: token.LSS, Mutated: token.LEQ, MutestID: 3, Constant: true},
+		{File: "repro.go", Package: "repro", NodeID: 3, Original: token.LEQ, Mutated: token.LSS, MutestID: 4, Constant: true},
+	}
+	out, _, err := instrumentFile(src, "repro.go", points)
+	if err != nil {
+		t.Fatalf("instrumentFile: %v", err)
+	}
+	mustParseInstrumented(t, out)
+	got := string(out)
+	for _, want := range []string{
+		"_mutest_on_const(1, (k) == (4), 0)",
+		"_mutest_on_const(2, (k) == (4), 1)",
+		"_mutest_on_const(3, (k) == (4), 0)",
+		"_mutest_on_const(4, (k) == (4), 1)",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in instrumented output:\n%s", want, got)
+		}
+	}
+
+	rt := string(generateRuntime("repro", []helperSpec{
+		{ID: 1, Original: token.GTR, Mutated: token.GEQ},
+		{ID: 2, Original: token.GEQ, Mutated: token.GTR},
+		{ID: 3, Original: token.LSS, Mutated: token.LEQ},
+		{ID: 4, Original: token.LEQ, Mutated: token.LSS},
+	}))
+	for _, want := range []string{
+		"func _mutest_cmp_1[T _mutest_ordered](a, b T) bool {\n\t_mutest_init()\n\tif _mutest_hit_file != nil {\n\t\t_mutest_record_cmp(1, a, b)\n\t} else if _mutest_active != 0 {\n\t\t_mutest_check_loop(1)\n\t}\n\tif _mutest_active == 1 {\n\t\tif a == b {\n\t\t\t_mutest_record_cmp_flip(false, a)\n\t\t}",
+		"func _mutest_cmp_2[T _mutest_ordered](a, b T) bool {\n\t_mutest_init()\n\tif _mutest_hit_file != nil {\n\t\t_mutest_record_cmp(2, a, b)\n\t} else if _mutest_active != 0 {\n\t\t_mutest_check_loop(2)\n\t}\n\tif _mutest_active == 2 {\n\t\tif a == b {\n\t\t\t_mutest_record_cmp_flip(true, a)\n\t\t}",
+		"func _mutest_cmp_3[T _mutest_ordered](a, b T) bool {\n\t_mutest_init()\n\tif _mutest_hit_file != nil {\n\t\t_mutest_record_cmp(3, a, b)\n\t} else if _mutest_active != 0 {\n\t\t_mutest_check_loop(3)\n\t}\n\tif _mutest_active == 3 {\n\t\tif a == b {\n\t\t\t_mutest_record_cmp_flip(false, a)\n\t\t}",
+		"func _mutest_cmp_4[T _mutest_ordered](a, b T) bool {\n\t_mutest_init()\n\tif _mutest_hit_file != nil {\n\t\t_mutest_record_cmp(4, a, b)\n\t} else if _mutest_active != 0 {\n\t\t_mutest_check_loop(4)\n\t}\n\tif _mutest_active == 4 {\n\t\tif a == b {\n\t\t\t_mutest_record_cmp_flip(true, a)\n\t\t}",
+	} {
+		if !strings.Contains(rt, want) {
+			t.Errorf("missing %q in generated runtime:\n%s", want, rt)
 		}
 	}
 }

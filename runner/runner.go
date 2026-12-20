@@ -29,6 +29,7 @@ type Result struct {
 	Reason   SurvivorReason // why the mutant survived (empty when killed, timed out, canceled, or errored)
 	Hint     string         // actionable hint explaining how to kill a surviving mutant
 	Boundary *Boundary      // baseline coverage of the equality boundary, when available
+	Flips    []Flip         // runtime flip sites captured when a weak_assertion mutant survived
 }
 
 // Summary aggregates all results.
@@ -247,6 +248,7 @@ launch:
 				"MUTEST_LOOP_BOUND=0",
 				"MUTEST_PKG_LOOP_BOUND=0",
 				"MUTEST_LOOP_FILE=",
+				"MUTEST_FLIP_FILE=",
 			)
 			output, err := process.CombinedOutput(cmd, 64<<10)
 			if err != nil {
@@ -325,8 +327,12 @@ func testMutantRuntime(ctx context.Context, pkg *engine.InstrumentedPackage, r R
 
 	cmd := process.Command(testCtx, pkg.BinaryPath, testArgsWithTimeout(timeout, cfg.Run, cfg.Short)...)
 	cmd.Dir = pkg.Dir
-	var loopPath string
+	var loopPath, flipPath string
 	var loopBound, pkgLoopBound uint64
+	if pkg.TempDir != "" {
+		flipPath = filepath.Join(pkg.TempDir, fmt.Sprintf("flip.%d", pt.MutestID))
+		_ = os.Remove(flipPath)
+	}
 	if pkg.Baseline != nil && pkg.TempDir != "" {
 		if hit, ok := pkg.Baseline[pt.MutestID]; ok && hit.CallBound > 0 {
 			loopBound = hit.CallBound
@@ -343,6 +349,7 @@ func testMutantRuntime(ctx context.Context, pkg *engine.InstrumentedPackage, r R
 		fmt.Sprintf("MUTEST_LOOP_BOUND=%d", loopBound),
 		fmt.Sprintf("MUTEST_PKG_LOOP_BOUND=%d", pkgLoopBound),
 		"MUTEST_LOOP_FILE="+loopPath,
+		"MUTEST_FLIP_FILE="+flipPath,
 	)
 	output, err := process.CombinedOutput(cmd, 64<<10)
 
@@ -352,6 +359,24 @@ func testMutantRuntime(ctx context.Context, pkg *engine.InstrumentedPackage, r R
 			loopDetected = true
 		}
 		_ = os.Remove(loopPath)
+	}
+	var flips []Flip
+	if flipPath != "" {
+		if err == nil && ctx.Err() == nil && !loopDetected {
+			if flipData, ferr := os.ReadFile(flipPath); ferr == nil {
+				for _, rec := range engine.ParseFlipRecords(flipData) {
+					flips = append(flips, Flip{
+						Test:     rec.Test,
+						File:     rec.File,
+						Line:     rec.Line,
+						Original: rec.Original,
+						Mutated:  rec.Mutated,
+						Value:    rec.Value,
+					})
+				}
+			}
+		}
+		_ = os.Remove(flipPath)
 	}
 
 	// Order matters: a canceled run and a timed-out run both kill the process
@@ -379,9 +404,10 @@ func testMutantRuntime(ctx context.Context, pkg *engine.InstrumentedPackage, r R
 		// Timed out: counted as detected upstream, but not KILLED here.
 	case err == nil:
 		// Tests passed with the mutation active: mutant survived.
+		r.Flips = flips
 		if pkg.Baseline != nil {
 			r.Reason = ReasonWeakAssertion
-			r.Hint = formatWeakAssertionHint(pt)
+			r.Hint = formatWeakAssertionHint(pt, flips)
 		}
 	case errors.As(err, &exitErr):
 		if !exitErr.ProcessState.Exited() {

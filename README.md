@@ -38,7 +38,7 @@ A change **survives** when the tests still pass. Check whether the missing case 
 
 - [Boundary coverage](#boundary-coverage) with `-cover` reports which comparisons reached equality in a single baseline run per target package.
 - **Fast** — One build per package, all mutants activated at runtime. Unreached comparisons and ordered comparisons whose `a == b` boundary was never hit during baseline are diagnosed immediately without spawning extra test processes
-- **Actionable boundary diagnostics** — Automatically classifies every surviving mutant (`[uncovered]`, `[boundary not tested]`, `[weak assertion or equivalent]`, `[no test files]`) and shows concrete runtime operand hints (e.g., `boundary age == 18 was never tested (saw age = 10, 25)`)
+- **Actionable diagnostics** — Automatically classifies every surviving mutant (`[uncovered]`, `[boundary not tested]`, `[weak assertion or equivalent]`, `[no test files]`), reports concrete runtime operand hints (e.g., `boundary age == 18 was never tested (saw age = 10, 25)`), and attributes weak assertions to the exact test function, call site, and flip direction (`flipped in TestCheckAccess (calc_test.go:24, true -> false)`)
 - **Parallel execution** — Worker pool bounded by CPU cores
 - **`go test`-compatible** — `--- KILLED:` / `--- SURVIVED:` output; `-v`, `-run`, `-timeout` work as expected
 - **`//mutest:skip`** — Exclude functions, blocks (`if`/`for`/`switch`/`select`/closures), or individual lines from mutation
@@ -132,7 +132,7 @@ mutest: testing with 10 workers, 30s timeout per mutant
 --- SURVIVED: calc.go:5:12  >= to > (0.00s) [boundary not tested]
         Hint: boundary age == 18 was never tested (saw age = 10, 25)
 --- SURVIVED: calc.go:18:7  == to != (0.21s) [weak assertion or equivalent]
-        Hint: comparison result flipped at runtime, but all tests still passed (missing assertion or equivalent mutant)
+        Hint: flipped in TestCheckAccess (calc_test.go:24, true -> false), yet all tests still passed (missing assertion or equivalent mutant)
 --- SURVIVED: calc.go:24:9  < to <= (0.00s) [uncovered]
         Hint: no test executed this comparison
 --- KILLED: calc.go:13:11  > to >= (0.63s)
@@ -152,7 +152,7 @@ Survived mutants (test gaps):
   2. calc.go:18:7  == to !=  [weak assertion or equivalent]
       if role == "admin" {
               ^^
-      Hint: comparison result flipped at runtime, but all tests still passed (missing assertion or equivalent mutant)
+      Hint: flipped in TestCheckAccess (calc_test.go:24, true -> false), yet all tests still passed (missing assertion or equivalent mutant)
   3. calc.go:24:9  < to <=  [uncovered]
       return score < 0
                    ^
@@ -180,7 +180,7 @@ Every surviving mutant is automatically classified using runtime telemetry recor
 | Tag / JSON `reason` | What happened | How to fix |
 |---------------------|---------------|------------|
 | `[boundary not tested]` (`boundary_miss`) | Ordered comparison (`>`, `>=`, `<`, `<=`) ran, but `a == b` was never exercised | Add a boundary test with the exact value shown in `Hint:` |
-| `[weak assertion or equivalent]` (`weak_assertion`) | The comparison's boolean result actually flipped at runtime, yet all tests passed | Assert the affected return value / side effect, or add `//mutest:skip` if equivalent |
+| `[weak assertion or equivalent]` (`weak_assertion`) | The comparison's boolean result actually flipped at runtime, yet all tests passed | Inspect the test(s) and flip direction listed in `Hint:` / JSON `flips` to assert the affected behavior, or add `//mutest:skip` if equivalent |
 | `[uncovered]` (`uncovered`) | No test executed this comparison at all | Add a test covering this code path |
 | `[no test files]` (`no_tests`) | Package has no `*_test.go` files | Add tests for the package |
 
@@ -281,6 +281,20 @@ For the age example, inspect the first comparison with `mutest -cover -json . | 
 ```
 
 The outer `lhs` and `rhs` are source expressions. For a missed boundary, `less` and `greater` each contain one available sample from that side of the comparison. Values are formatted strings and may be truncated. Review sample data before sharing reports.
+
+When a `weak_assertion` mutant survives, mutation results also include a `flips` array (up to 8 deduplicated runtime flip sites) showing which test(s) observed the flipped outcome and still passed:
+
+```json
+{
+  "test": "TestCheckAccess",
+  "file": "calc_test.go",
+  "line": 24,
+  "original": true,
+  "mutated": false
+}
+```
+
+For ordered comparisons (`>`, `>=`, `<`, `<=`), each entry also includes `"value"` with the formatted boundary operand value. `flips` is omitted for killed, timed-out, canceled, or errored mutants.
 
 ### Diff Mode
 
@@ -425,10 +439,10 @@ $ mutest -dry-run -json ./...
 
 1. **Parse** — `go/parser` builds an AST from every non-test `.go` file
 2. **Discover** — Walk the AST to find `ast.BinaryExpr` with `>`, `>=`, `<`, `<=`, `==`, `!=` (respecting `//mutest:skip`)
-3. **Instrument** — Replace each ordered comparison with a generic helper call (e.g., `a > b` → `_mutest_cmp_1(a, b)`) and each equality comparison with a flip of its result (`a == b` → `(a == b) != _mutest_on(1)`; the original comparison stays in place because its operands may legally have different static types, e.g. `any == error`), then generate a runtime file that switches behavior based on `MUTEST_ID`
+3. **Instrument** — Replace each ordered comparison with a generic helper call (e.g., `a > b` → `_mutest_cmp_1(a, b)`) and each equality comparison with a bool-preserving flip helper (`a == b` → `(_mutest_eq(1, a == b) != (0 == 1))`; the original comparison stays verbatim in place because its operands may legally have different static types, e.g. `any == error`, or call `recover()` directly from a deferred function), then generate a runtime file that switches behavior based on `MUTEST_ID`
 4. **Build** — Compile one test binary per package with all mutations embedded
 5. **Verify baseline** — Run each test binary once with **no** mutation active, recording which mutation IDs were reached, per-site execution count bounds, whether ordered comparisons ever hit `a == b` (plus closest observed `<` and `>` operand samples), and how long the suite took. Baseline telemetry is scoped per package, merges monotonically across `os.Args[0]` helper subprocesses, and falls back to full execution if any write error occurs. If any package's tests fail without a mutation, mutest aborts (a broken or flaky suite would otherwise make every mutant a false KILLED)
-6. **Test** — Mutants never reached during the baseline run (`uncovered`) and ordered comparisons whose `a == b` boundary was never hit (`boundary_miss` — mathematically guaranteed across all Go ordered types, including `NaN` and `±0.0`, to evaluate identically when `a != b`) are immediately reported `SURVIVED` without spawning a test process. Remaining mutants run the pre-built binary once per mutation with `MUTEST_ID=N`, in a worker pool that runs packages in parallel and mutants within a package sequentially to avoid shared fixture conflicts. Runaway infinite loops (mutations whose execution count explodes far beyond the measured baseline bound while spinning) are detected in-process and aborted within milliseconds as `TIMEOUT` rather than waiting for the full timeout ceiling. Unless `-timeout` is explicitly passed, per-package timeouts scale automatically from the measured baseline duration (`max(2s, 5×baseline + 1s)`, capped at `30s`) as a backstop for blocking hangs. Each binary runs with its package directory as the working directory, so `testdata` relative paths resolve
+6. **Test** — Mutants never reached during the baseline run (`uncovered`) and ordered comparisons whose `a == b` boundary was never hit (`boundary_miss` — mathematically guaranteed across all Go ordered types, including `NaN` and `±0.0`, to evaluate identically when `a != b`) are immediately reported `SURVIVED` without spawning a test process. Remaining mutants run the pre-built binary once per mutation with `MUTEST_ID=N`, in a worker pool that runs packages in parallel and mutants within a package sequentially to avoid shared fixture conflicts. When the active mutation flips a comparison's result, the runtime records up to 8 deduplicated call sites (test function, `*_test.go` file:line, flip direction, and boundary value for ordered comparisons) so surviving `weak_assertion` mutants report exactly which tests passed despite the flip. Runaway infinite loops (mutations whose execution count explodes far beyond the measured baseline bound while spinning) are detected in-process and aborted within milliseconds as `TIMEOUT` rather than waiting for the full timeout ceiling. Unless `-timeout` is explicitly passed, per-package timeouts scale automatically from the measured baseline duration (`max(2s, 5×baseline + 1s)`, capped at `30s`) as a backstop for blocking hangs. Each binary runs with its package directory as the working directory, so `testdata` relative paths resolve
 7. **Judge** — `exit 0` = survived, `exit != 0` = killed (caught), timeout = detected (hung)
 
 Thresholds use the unrounded kill rate. Captured build/test output retains at most the last 64 KiB per process, with a truncation marker when needed. Timeouts cancel the test process tree on Unix and Windows.

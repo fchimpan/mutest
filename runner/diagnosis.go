@@ -3,11 +3,23 @@ package runner
 import (
 	"fmt"
 	"go/token"
+	"path/filepath"
 	"strings"
 
 	"github.com/fchimpan/mutest/engine"
 	"github.com/fchimpan/mutest/mutator"
 )
+
+// Flip describes a runtime site where an active mutation changed a comparison's
+// boolean outcome during a test run that still passed.
+type Flip struct {
+	Test     string `json:"test,omitempty"`
+	File     string `json:"file,omitempty"`
+	Line     int    `json:"line,omitempty"`
+	Original bool   `json:"original"`
+	Mutated  bool   `json:"mutated"`
+	Value    string `json:"value,omitempty"`
+}
 
 // SurvivorReason classifies why a surviving mutant was not killed by tests.
 type SurvivorReason string
@@ -127,11 +139,105 @@ func formatBoundaryMissHint(pt mutator.MutationPoint, hit engine.BaselineHit) st
 	return fmt.Sprintf("boundary %s == %s was never tested", lhs, rhs)
 }
 
-func formatWeakAssertionHint(pt mutator.MutationPoint) string {
+const maxHintFlipSites = 3
+
+func formatWeakAssertionHint(pt mutator.MutationPoint, flips []Flip) string {
+	const suffix = ", yet all tests still passed (missing assertion or equivalent mutant)"
 	if isOrderedToken(pt.Original) {
 		lhs := cleanOperandExpr(pt.LHSExpr, "LHS")
 		rhs := cleanOperandExpr(pt.RHSExpr, "RHS")
-		return fmt.Sprintf("boundary %s == %s was executed, but all tests still passed (missing assertion or equivalent mutant)", lhs, rhs)
+		if len(flips) == 0 {
+			return fmt.Sprintf("boundary %s == %s was executed, but all tests still passed (missing assertion or equivalent mutant)", lhs, rhs)
+		}
+		sharedVal, includePerFlipVal := classifyBoundaryFlipValues(lhs, rhs, flips)
+		target := fmt.Sprintf("%s == %s", lhs, rhs)
+		if sharedVal != "" {
+			target = fmt.Sprintf("%s (%s)", target, sharedVal)
+		}
+		sites, hasNamed := formatFlipSites(flips, includePerFlipVal)
+		if hasNamed {
+			return fmt.Sprintf("boundary %s was hit in %s%s", target, sites, suffix)
+		}
+		return fmt.Sprintf("boundary %s was hit (%s)%s", target, sites, suffix)
 	}
-	return "comparison result flipped at runtime, but all tests still passed (missing assertion or equivalent mutant)"
+	if len(flips) == 0 {
+		return "comparison result flipped at runtime, but all tests still passed (missing assertion or equivalent mutant)"
+	}
+	sites, hasNamed := formatFlipSites(flips, false)
+	if hasNamed {
+		return fmt.Sprintf("flipped in %s%s", sites, suffix)
+	}
+	return fmt.Sprintf("comparison result flipped (%s)%s", sites, suffix)
+}
+
+// classifyBoundaryFlipValues determines whether ordered flip values should be
+// shown once in the boundary target (e.g. `retries == maxRetries (3)`) or per
+// flip site (when multiple distinct boundary values were observed).
+func classifyBoundaryFlipValues(lhs, rhs string, flips []Flip) (sharedVal string, perFlip bool) {
+	var unique []string
+	for _, f := range flips {
+		if f.Value == "" {
+			continue
+		}
+		found := false
+		for _, u := range unique {
+			if u == f.Value {
+				found = true
+				break
+			}
+		}
+		if !found {
+			unique = append(unique, f.Value)
+		}
+	}
+	switch len(unique) {
+	case 0:
+		return "", false
+	case 1:
+		v := unique[0]
+		if !sameLiteralValue(lhs, v) && !sameLiteralValue(rhs, v) {
+			return v, false
+		}
+		return "", false
+	default:
+		return "", true
+	}
+}
+
+func formatFlipSites(flips []Flip, includeVal bool) (string, bool) {
+	limit := min(len(flips), maxHintFlipSites)
+	parts := make([]string, 0, limit)
+	hasNamed := false
+	for _, f := range flips[:limit] {
+		dir := fmt.Sprintf("%t -> %t", f.Original, f.Mutated)
+		loc := ""
+		if f.File != "" && f.Line > 0 {
+			loc = fmt.Sprintf("%s:%d", filepath.Base(f.File), f.Line)
+		}
+		var detailParts []string
+		if f.Test != "" && loc != "" {
+			detailParts = append(detailParts, loc)
+		}
+		if includeVal && f.Value != "" {
+			detailParts = append(detailParts, f.Value)
+		}
+		detailParts = append(detailParts, dir)
+		details := strings.Join(detailParts, ", ")
+
+		switch {
+		case f.Test != "":
+			hasNamed = true
+			parts = append(parts, fmt.Sprintf("%s (%s)", f.Test, details))
+		case loc != "":
+			hasNamed = true
+			parts = append(parts, fmt.Sprintf("%s (%s)", loc, details))
+		default:
+			parts = append(parts, details)
+		}
+	}
+	out := strings.Join(parts, ", ")
+	if extra := len(flips) - limit; extra > 0 {
+		out += fmt.Sprintf(" (+%d more)", extra)
+	}
+	return out, hasNamed
 }
