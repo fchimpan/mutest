@@ -40,6 +40,7 @@ type JSONResult struct {
 	Canceled bool             `json:"canceled,omitempty"`
 	Error    string           `json:"error,omitempty"`
 	Boundary *runner.Boundary `json:"boundary,omitempty"`
+	Flips    []runner.Flip    `json:"flips,omitempty"`
 }
 
 // JSONSummary is the JSON wire format for the aggregate run summary.
@@ -87,6 +88,15 @@ func ToJSONResult(r runner.Result, rpc *RelPathCache) JSONResult {
 	} else if status == "survived" {
 		jr.Reason = string(r.Reason)
 		jr.Hint = r.Hint
+		if len(r.Flips) > 0 {
+			jr.Flips = make([]runner.Flip, len(r.Flips))
+			for i, f := range r.Flips {
+				if f.File != "" {
+					f.File = rpc.Get(f.File)
+				}
+				jr.Flips[i] = f
+			}
+		}
 	}
 	return jr
 }

@@ -289,16 +289,22 @@ func instrumentFile(src []byte, filePath string, points []mutator.MutationPoint)
 			// helper cannot infer, and moving them into a helper or closure
 			// would change meaning: `any`-boxing makes named-vs-unnamed
 			// concrete types compare unequal, and recover() stops a panic
-			// only when called directly by a deferred function. Since the
-			// mutation is exactly a negation, XOR the original comparison —
-			// left verbatim in place, evaluated once — with the mutation
-			// switch. A comparison also yields an untyped bool, so
-			// defined-bool-type contexts keep compiling.
-			callExpr = fmt.Sprintf("(%s %s %s) != _mutest_on(%d)", lhs, pt.Original.String(), rhs, pt.MutestID)
+			// only when called directly by a deferred function. Evaluating
+			// the comparison directly as the bool argument to _mutest_eq
+			// keeps the operands verbatim in place (and recover() in the
+			// deferred frame) while letting the runtime observe the
+			// original outcome for flip attribution. Comparing against
+			// `(0 == 1)` yields an untyped bool so defined-bool-type
+			// contexts keep compiling.
+			callExpr = fmt.Sprintf("(_mutest_eq(%d, %s %s %s) != (0 == 1))", pt.MutestID, lhs, pt.Original.String(), rhs)
 		} else if pt.Constant {
 			// Keep arbitrary-precision constant operands in their original context
 			// while still recording whether the constant boundary LHS == RHS holds.
-			callExpr = fmt.Sprintf("((%s %s %s) != _mutest_on_const(%d, (%s) == (%s)))", lhs, pt.Original.String(), rhs, pt.MutestID, lhs, rhs)
+			origEq := 0
+			if pt.Original == token.GEQ || pt.Original == token.LEQ {
+				origEq = 1
+			}
+			callExpr = fmt.Sprintf("((%s %s %s) != _mutest_on_const(%d, (%s) == (%s), %d))", lhs, pt.Original.String(), rhs, pt.MutestID, lhs, rhs, origEq)
 		} else {
 			// Ordered mutations are not negations (`>` vs `>=`), so they go
 			// through a generic helper instead. Compare against `(0 == 1)` rather
@@ -423,6 +429,7 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 	if len(helpers) > 0 {
 		b.WriteString("\t_mutest_reflect \"reflect\"\n")
 	}
+	b.WriteString("\t_mutest_runtime \"runtime\"\n")
 	b.WriteString("\t_mutest_strconv \"strconv\"\n")
 	b.WriteString("\t_mutest_sync \"sync\"\n")
 	b.WriteString("\t_mutest_atomic \"sync/atomic\"\n")
@@ -457,6 +464,11 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 	b.WriteString("\t_mutest_loop_start     _mutest_atomic.Int64\n")
 	b.WriteString("\t_mutest_pkg_calls      _mutest_atomic.Uint64\n")
 	b.WriteString("\t_mutest_pkg_start      _mutest_atomic.Int64\n")
+	b.WriteString("\t_mutest_flip_file      string\n")
+	b.WriteString("\t_mutest_flip_calls     _mutest_atomic.Uint64\n")
+	b.WriteString("\t_mutest_flip_count     _mutest_atomic.Uint32\n")
+	b.WriteString("\t_mutest_flip_mu        _mutest_sync.Mutex\n")
+	b.WriteString("\t_mutest_flip_seen      map[string]bool\n")
 	b.WriteString("\t_mutest_once           _mutest_sync.Once\n")
 	b.WriteString(")\n\n")
 	b.WriteString("func init() {\n")
@@ -480,6 +492,7 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 		b.WriteString("\t\t\t\t_mutest_pkg_loop_bound, _ = _mutest_strconv.ParseUint(plb, 10, 64)\n")
 		b.WriteString("\t\t\t}\n")
 		b.WriteString("\t\t\t_mutest_loop_file = _mutest_os.Getenv(\"MUTEST_LOOP_FILE\")\n")
+		b.WriteString("\t\t\t_mutest_flip_file = _mutest_os.Getenv(\"MUTEST_FLIP_FILE\")\n")
 		b.WriteString("\t\t}\n")
 	b.WriteString("\t\tif p := _mutest_os.Getenv(\"MUTEST_HIT_FILE\"); p != \"\" && _mutest_pkg_ok(\"MUTEST_HIT_PKG\") {\n")
 	b.WriteString("\t\t\tif f, err := _mutest_os.OpenFile(p, _mutest_os.O_WRONLY|_mutest_os.O_CREATE, 0600); err == nil {\n")
@@ -626,13 +639,108 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 	b.WriteString("\t}\n")
 	b.WriteString("}\n\n")
 
-	b.WriteString("func _mutest_on(id int) bool {\n")
-	b.WriteString("\t_mutest_init()\n")
-	b.WriteString("\t_mutest_record_hit(id)\n")
-	b.WriteString("\treturn _mutest_active == id\n")
+	b.WriteString("func _mutest_is_test_sym(sym string) bool {\n")
+	b.WriteString("\tfor _, prefix := range []string{\"Test\", \"Benchmark\", \"Fuzz\", \"Example\"} {\n")
+	b.WriteString("\t\tif len(sym) >= len(prefix) && sym[:len(prefix)] == prefix {\n")
+	b.WriteString("\t\t\tif len(sym) == len(prefix) {\n")
+	b.WriteString("\t\t\t\treturn true\n")
+	b.WriteString("\t\t\t}\n")
+	b.WriteString("\t\t\tc := sym[len(prefix)]\n")
+	b.WriteString("\t\t\tif c < 'a' || c > 'z' {\n")
+	b.WriteString("\t\t\t\treturn true\n")
+	b.WriteString("\t\t\t}\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\treturn false\n")
 	b.WriteString("}\n\n")
 
-	b.WriteString("func _mutest_on_const(id int, eq bool) bool {\n")
+	b.WriteString("func _mutest_caller_test() (string, string, int) {\n")
+	b.WriteString("\tvar pcs [32]uintptr\n")
+	b.WriteString("\tn := _mutest_runtime.Callers(3, pcs[:])\n")
+	b.WriteString("\tif n == 0 {\n")
+	b.WriteString("\t\treturn \"\", \"\", 0\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tframes := _mutest_runtime.CallersFrames(pcs[:n])\n")
+	b.WriteString("\tfor {\n")
+	b.WriteString("\t\tf, more := frames.Next()\n")
+	b.WriteString("\t\tif len(f.File) >= 8 && f.File[len(f.File)-8:] == \"_test.go\" {\n")
+	b.WriteString("\t\t\tfn := f.Function\n")
+	b.WriteString("\t\t\tif slash := len(fn) - 1; slash >= 0 {\n")
+	b.WriteString("\t\t\t\tfor i := slash; i >= 0; i-- {\n")
+	b.WriteString("\t\t\t\t\tif fn[i] == '/' {\n")
+	b.WriteString("\t\t\t\t\t\tfn = fn[i+1:]\n")
+	b.WriteString("\t\t\t\t\t\tbreak\n")
+	b.WriteString("\t\t\t\t\t}\n")
+	b.WriteString("\t\t\t\t}\n")
+	b.WriteString("\t\t\t}\n")
+	b.WriteString("\t\t\tfor i := 0; i < len(fn); i++ {\n")
+	b.WriteString("\t\t\t\tif fn[i] == '.' {\n")
+	b.WriteString("\t\t\t\t\tsym := fn[i+1:]\n")
+	b.WriteString("\t\t\t\t\tif _mutest_is_test_sym(sym) {\n")
+	b.WriteString("\t\t\t\t\t\tfor j := 0; j < len(sym); j++ {\n")
+	b.WriteString("\t\t\t\t\t\t\tif sym[j] == '.' {\n")
+	b.WriteString("\t\t\t\t\t\t\t\tsym = sym[:j]\n")
+	b.WriteString("\t\t\t\t\t\t\t\tbreak\n")
+	b.WriteString("\t\t\t\t\t\t\t}\n")
+	b.WriteString("\t\t\t\t\t\t}\n")
+	b.WriteString("\t\t\t\t\t\treturn sym, f.File, f.Line\n")
+	b.WriteString("\t\t\t\t\t}\n")
+	b.WriteString("\t\t\t\t\tbreak\n")
+	b.WriteString("\t\t\t\t}\n")
+	b.WriteString("\t\t\t}\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t\tif !more {\n")
+	b.WriteString("\t\t\tbreak\n")
+	b.WriteString("\t\t}\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\treturn \"\", \"\", 0\n")
+	b.WriteString("}\n\n")
+
+	b.WriteString("func _mutest_record_flip_now(orig bool, val string) {\n")
+	b.WriteString("\ttestName, file, line := _mutest_caller_test()\n")
+	b.WriteString("\torigStr := \"0\"\n")
+	b.WriteString("\tif orig {\n")
+	b.WriteString("\t\torigStr = \"1\"\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tentry := testName + \"\\t\" + file + \"\\t\" + _mutest_strconv.Itoa(line) + \"\\t\" + origStr + \"\\t\" + val\n")
+	b.WriteString("\t_mutest_flip_mu.Lock()\n")
+	b.WriteString("\tdefer _mutest_flip_mu.Unlock()\n")
+	b.WriteString("\tif len(_mutest_flip_seen) >= 8 || _mutest_flip_seen[entry] {\n")
+	b.WriteString("\t\treturn\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tif _mutest_flip_seen == nil {\n")
+	b.WriteString("\t\t_mutest_flip_seen = make(map[string]bool, 8)\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\t_mutest_flip_seen[entry] = true\n")
+	b.WriteString("\t_mutest_flip_count.Store(uint32(len(_mutest_flip_seen)))\n")
+	b.WriteString("\tif f, err := _mutest_os.OpenFile(_mutest_flip_file, _mutest_os.O_WRONLY|_mutest_os.O_CREATE|_mutest_os.O_APPEND, 0600); err == nil {\n")
+	b.WriteString("\t\t_, _ = f.WriteString(entry + \"\\n\")\n")
+	b.WriteString("\t\t_ = f.Close()\n")
+	b.WriteString("\t}\n")
+	b.WriteString("}\n\n")
+
+	b.WriteString("func _mutest_record_flip(orig bool) {\n")
+	b.WriteString("\tif _mutest_flip_file == \"\" || _mutest_flip_count.Load() >= 8 {\n")
+	b.WriteString("\t\treturn\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\tc := _mutest_flip_calls.Add(1)\n")
+	b.WriteString("\tif c > 16 && c&(c-1) != 0 {\n")
+	b.WriteString("\t\treturn\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\t_mutest_record_flip_now(orig, \"\")\n")
+	b.WriteString("}\n\n")
+
+	b.WriteString("func _mutest_eq(id int, orig bool) bool {\n")
+	b.WriteString("\t_mutest_init()\n")
+	b.WriteString("\t_mutest_record_hit(id)\n")
+	b.WriteString("\tif _mutest_active == id {\n")
+	b.WriteString("\t\t_mutest_record_flip(orig)\n")
+	b.WriteString("\t\treturn !orig\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\treturn orig\n")
+	b.WriteString("}\n\n")
+
+	b.WriteString("func _mutest_on_const(id int, eq bool, origEq int) bool {\n")
 	b.WriteString("\t_mutest_init()\n")
 	b.WriteString("\tif _mutest_hit_file != nil {\n")
 	b.WriteString("\t\t_mutest_record_call(id)\n")
@@ -644,7 +752,11 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 	b.WriteString("\t} else if _mutest_active != 0 {\n")
 	b.WriteString("\t\t_mutest_check_loop(id)\n")
 	b.WriteString("\t}\n")
-	b.WriteString("\treturn _mutest_active == id && eq\n")
+	b.WriteString("\tif _mutest_active == id && eq {\n")
+	b.WriteString("\t\t_mutest_record_flip(origEq != 0)\n")
+	b.WriteString("\t\treturn true\n")
+	b.WriteString("\t}\n")
+	b.WriteString("\treturn false\n")
 	b.WriteString("}\n")
 
 	if len(helpers) > 0 {
@@ -813,9 +925,20 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 		b.WriteString("\tif sampleDirty {\n")
 		b.WriteString("\t\t_mutest_flush_samples(id, s)\n")
 		b.WriteString("\t}\n")
+		b.WriteString("}\n\n")
+		b.WriteString("func _mutest_record_cmp_flip[T _mutest_ordered](orig bool, a T) {\n")
+		b.WriteString("\tif _mutest_flip_file == \"\" || _mutest_flip_count.Load() >= 8 {\n")
+		b.WriteString("\t\treturn\n")
+		b.WriteString("\t}\n")
+		b.WriteString("\tc := _mutest_flip_calls.Add(1)\n")
+		b.WriteString("\tif c > 16 && c&(c-1) != 0 {\n")
+		b.WriteString("\t\treturn\n")
+		b.WriteString("\t}\n")
+		b.WriteString("\t_mutest_record_flip_now(orig, _mutest_format_val(a))\n")
 		b.WriteString("}\n")
 	}
 	for _, h := range helpers {
+		origAtEq := h.Original == token.GEQ || h.Original == token.LEQ
 		b.WriteString("\n")
 		fmt.Fprintf(&b, "func _mutest_cmp_%d[T _mutest_ordered](a, b T) bool {\n", h.ID)
 		b.WriteString("\t_mutest_init()\n")
@@ -825,6 +948,7 @@ func generateRuntimeForPackage(pkg, importPath string, helpers []helperSpec, max
 		fmt.Fprintf(&b, "\t\t_mutest_check_loop(%d)\n", h.ID)
 		b.WriteString("\t}\n")
 		fmt.Fprintf(&b, "\tif _mutest_active == %d {\n", h.ID)
+		fmt.Fprintf(&b, "\t\tif a == b {\n\t\t\t_mutest_record_cmp_flip(%t, a)\n\t\t}\n", origAtEq)
 		fmt.Fprintf(&b, "\t\treturn a %s b\n", h.Mutated.String())
 		b.WriteString("\t}\n")
 		fmt.Fprintf(&b, "\treturn a %s b\n", h.Original.String())

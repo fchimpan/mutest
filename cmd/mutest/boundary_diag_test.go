@@ -165,8 +165,8 @@ func TestAllScenarios(t *testing.T) {
 		"Hint: boundary age == 18 was never tested (saw age = 10, 25)",
 		"Hint: boundary r == 2 was never tested (saw r = 1, 5)",
 		"[weak assertion or equivalent]",
-		"Hint: boundary n == 5 was executed, but all tests still passed",
-		"Hint: comparison result flipped at runtime, but all tests still passed",
+		"Hint: boundary n == 5 was hit in TestAllScenarios (lib_test.go:",
+		"Hint: flipped in TestAllScenarios (lib_test.go:",
 		"[uncovered]",
 		"[no test files]",
 	} {
@@ -202,10 +202,16 @@ func TestAllScenarios(t *testing.T) {
 	if weakOrd.Status != "survived" || weakOrd.Reason != "weak_assertion" {
 		t.Errorf("WeakOrder expected survived/weak_assertion, got %+v", weakOrd)
 	}
+	if len(weakOrd.Flips) == 0 || weakOrd.Flips[0].Test != "TestAllScenarios" || weakOrd.Flips[0].File != "lib_test.go" || weakOrd.Flips[0].Value != "5" {
+		t.Errorf("WeakOrder expected flip attribution, got %+v", weakOrd.Flips)
+	}
 
 	weakEq := byLineReason[`return s == "admin"`]
 	if weakEq.Status != "survived" || weakEq.Reason != "weak_assertion" {
 		t.Errorf("WeakEquality expected survived/weak_assertion, got %+v", weakEq)
+	}
+	if len(weakEq.Flips) == 0 || weakEq.Flips[0].Test != "TestAllScenarios" || weakEq.Flips[0].File != "lib_test.go" {
+		t.Errorf("WeakEquality expected flip attribution, got %+v", weakEq.Flips)
 	}
 
 	uncov := byLineReason["return n < 10"]

@@ -174,3 +174,46 @@ func TestJSONResultBoundary(t *testing.T) {
 		t.Fatalf("unexpected boundary: %s", b)
 	}
 }
+
+func TestJSONResultFlips(t *testing.T) {
+	rpc := NewRelPathCache("/work")
+	result := runner.Result{
+		Point:  mutator.MutationPoint{File: "/work/order.go"},
+		Reason: runner.ReasonWeakAssertion,
+		Hint:   "flipped in TestProcessOrder (order_test.go:12, true -> false), yet all tests still passed (missing assertion or equivalent mutant)",
+		Flips: []runner.Flip{
+			{Test: "TestProcessOrder", File: "/work/order_test.go", Line: 12, Original: true, Mutated: false},
+		},
+	}
+	b, err := json.Marshal(ToJSONResult(result, rpc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded map[string]any
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	flips, ok := decoded["flips"].([]any)
+	if !ok || len(flips) != 1 {
+		t.Fatalf("flips: %s", b)
+	}
+	first, ok := flips[0].(map[string]any)
+	if !ok || first["test"] != "TestProcessOrder" || first["file"] != "order_test.go" || first["line"] != float64(12) || first["original"] != true || first["mutated"] != false {
+		t.Fatalf("unexpected flip entry: %s", b)
+	}
+
+	// Killed result must omit flips even if populated.
+	killed := result
+	killed.Killed = true
+	b, err = json.Marshal(ToJSONResult(killed, rpc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded = nil
+	if err := json.Unmarshal(b, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := decoded["flips"]; ok {
+		t.Fatalf("killed result should omit flips: %s", b)
+	}
+}

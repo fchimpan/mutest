@@ -178,16 +178,84 @@ func TestFormatBoundaryMissHint(t *testing.T) {
 
 func TestFormatWeakAssertionHint(t *testing.T) {
 	for _, op := range []token.Token{token.GTR, token.GEQ, token.LSS, token.LEQ} {
-		got := formatWeakAssertionHint(mutator.MutationPoint{Original: op, LHSExpr: "a", RHSExpr: "b"})
+		got := formatWeakAssertionHint(mutator.MutationPoint{Original: op, LHSExpr: "a", RHSExpr: "b"}, nil)
 		if !strings.Contains(got, "boundary a == b was executed") {
 			t.Errorf("ordered op %s: got %q", op, got)
 		}
 	}
 	for _, op := range []token.Token{token.EQL, token.NEQ} {
-		got := formatWeakAssertionHint(mutator.MutationPoint{Original: op, LHSExpr: "a", RHSExpr: "b"})
+		got := formatWeakAssertionHint(mutator.MutationPoint{Original: op, LHSExpr: "a", RHSExpr: "b"}, nil)
 		if !strings.Contains(got, "comparison result flipped at runtime") {
 			t.Errorf("equality op %s: got %q", op, got)
 		}
+	}
+
+	cases := []struct {
+		name  string
+		pt    mutator.MutationPoint
+		flips []Flip
+		want  string
+	}{
+		{
+			name: "equality_single_named_test",
+			pt:   mutator.MutationPoint{Original: token.EQL, LHSExpr: "role", RHSExpr: `"admin"`},
+			flips: []Flip{
+				{Test: "TestProcessOrder", File: "/repo/order_test.go", Line: 12, Original: true, Mutated: false},
+			},
+			want: "flipped in TestProcessOrder (order_test.go:12, true -> false), yet all tests still passed (missing assertion or equivalent mutant)",
+		},
+		{
+			name: "equality_multiple_and_capped",
+			pt:   mutator.MutationPoint{Original: token.NEQ, LHSExpr: "a", RHSExpr: "b"},
+			flips: []Flip{
+				{Test: "TestA", File: "/repo/a_test.go", Line: 10, Original: true, Mutated: false},
+				{Test: "TestB", File: "/repo/b_test.go", Line: 20, Original: false, Mutated: true},
+				{Test: "TestC", File: "/repo/c_test.go", Line: 30, Original: true, Mutated: false},
+				{Test: "TestD", File: "/repo/d_test.go", Line: 40, Original: false, Mutated: true},
+			},
+			want: "flipped in TestA (a_test.go:10, true -> false), TestB (b_test.go:20, false -> true), TestC (c_test.go:30, true -> false) (+1 more), yet all tests still passed (missing assertion or equivalent mutant)",
+		},
+		{
+			name: "ordered_literal_rhs_omits_redundant_value",
+			pt:   mutator.MutationPoint{Original: token.GEQ, LHSExpr: "age", RHSExpr: "18"},
+			flips: []Flip{
+				{Test: "TestIsAdult", File: "/repo/calc_test.go", Line: 15, Original: true, Mutated: false, Value: "18"},
+			},
+			want: "boundary age == 18 was hit in TestIsAdult (calc_test.go:15, true -> false), yet all tests still passed (missing assertion or equivalent mutant)",
+		},
+		{
+			name: "ordered_variable_rhs_includes_shared_value",
+			pt:   mutator.MutationPoint{Original: token.LSS, LHSExpr: "retries", RHSExpr: "maxRetries"},
+			flips: []Flip{
+				{Test: "TestRetry", File: "/repo/retry_test.go", Line: 22, Original: false, Mutated: true, Value: "3"},
+			},
+			want: "boundary retries == maxRetries (3) was hit in TestRetry (retry_test.go:22, false -> true), yet all tests still passed (missing assertion or equivalent mutant)",
+		},
+		{
+			name: "ordered_multiple_distinct_values_shown_per_site",
+			pt:   mutator.MutationPoint{Original: token.GEQ, LHSExpr: "a", RHSExpr: "b"},
+			flips: []Flip{
+				{Test: "TestCmp", File: "/repo/cmp_test.go", Line: 10, Original: true, Mutated: false, Value: "3"},
+				{Test: "TestCmp", File: "/repo/cmp_test.go", Line: 15, Original: true, Mutated: false, Value: "10"},
+			},
+			want: "boundary a == b was hit in TestCmp (cmp_test.go:10, 3, true -> false), TestCmp (cmp_test.go:15, 10, true -> false), yet all tests still passed (missing assertion or equivalent mutant)",
+		},
+		{
+			name: "equality_anonymous_caller",
+			pt:   mutator.MutationPoint{Original: token.EQL, LHSExpr: "x", RHSExpr: "y"},
+			flips: []Flip{
+				{Original: true, Mutated: false},
+			},
+			want: "comparison result flipped (true -> false), yet all tests still passed (missing assertion or equivalent mutant)",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := formatWeakAssertionHint(tc.pt, tc.flips); got != tc.want {
+				t.Errorf("got  %q\nwant %q", got, tc.want)
+			}
+		})
 	}
 }
 
