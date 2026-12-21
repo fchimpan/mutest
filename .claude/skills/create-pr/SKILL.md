@@ -1,11 +1,11 @@
 ---
 name: create-pr
-description: Create a pull request for the mutest repository with proper conventions. Use this skill whenever the user asks to create a PR, open a pull request, submit changes for review, or says things like "PR作って", "PRお願い", "create pr", "open pr", "submit pr". Also use when the user has finished a task and wants to send it upstream.
+description: Create a pull request for the offby repository with proper conventions. Use this skill whenever the user asks to create a PR, open a pull request, submit changes for review, or says things like "PR作って", "PRお願い", "create pr", "open pr", "submit pr". Also use when the user has finished a task and wants to send it upstream.
 ---
 
-# Create PR for mutest
+# Create PR for offby
 
-This skill creates a pull request following mutest's established conventions. It handles branch creation, pre-flight checks, and PR submission via `gh`.
+This skill creates a pull request following `offby`'s established conventions. It handles branch creation, pre-flight checks, and PR submission via `gh`.
 
 ## Workflow
 
@@ -29,32 +29,25 @@ Identify:
 
 If still on `main`, create a branch following this naming convention:
 
-| Type       | Branch name example              |
-|------------|----------------------------------|
-| Feature    | `feat/add-logical-mutator`       |
-| Bug fix    | `fix/overlay-cleanup-race`       |
-| Performance| `perf/parallel-discovery`        |
-| Refactor   | `refactor/simplify-engine-api`   |
-| Chore      | `chore/update-ci-go-version`     |
+| Type        | Branch name example              |
+|-------------|----------------------------------|
+| Feature     | `feat/add-per-test-routing`      |
+| Bug fix     | `fix/overlay-cleanup-race`       |
+| Performance | `perf/parallel-discovery`        |
+| Refactor    | `refactor/simplify-engine-api`   |
+| Chore       | `chore/update-ci-go-version`     |
 
 Use lowercase, hyphen-separated, concise descriptions.
 
 ### 3. Organize and commit changes
 
-Group uncommitted changes into meaningful, logical units. Each commit should represent one coherent change — not "all files I touched" but "this set of changes achieves X".
-
-If you find changes that are unrelated to the main task (e.g., an unrelated fix mixed in with a feature), ask the user whether they belong in this PR. If the user confirms they're unrelated, exclude them from this PR — leave them uncommitted or stash them for a separate PR.
+Group uncommitted changes into meaningful, logical units. Each commit should represent one coherent change.
 
 Commit message format (conventional commits):
 
 ```
 <type>: <short description>
 ```
-
-Examples:
-- `feat: add logical operator mutator for && and ||`
-- `fix: prevent data race in progress callback`
-- `perf: cache parsed ASTs across mutation points`
 
 Keep the subject line under 72 characters. Add a body only if the "why" isn't obvious from the subject.
 
@@ -79,7 +72,7 @@ git push -u origin HEAD
 
 PR title: use the same conventional commit format as the commit message, under 70 characters.
 
-PR body template (use a HEREDOC for correct formatting):
+PR body template:
 
 ```bash
 gh pr create --title "<type>: <description>" --body "$(cat <<'EOF'

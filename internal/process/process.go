@@ -44,7 +44,7 @@ func (b *tailBuffer) Write(p []byte) (int, error) {
 	if len(b.data)+n > b.limit {
 		b.truncated = true
 		// At n == limit both branches discard all old bytes and retain p.
-		if n >= b.limit { //mutest:skip
+		if n >= b.limit { //offby:skip
 			b.data = append(b.data[:0], p[n-b.limit:]...)
 			return n, nil
 		}
