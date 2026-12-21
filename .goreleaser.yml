@@ -1,6 +1,6 @@
 version: 2
 
-project_name: mutest
+project_name: offby
 
 before:
   hooks:
@@ -8,8 +8,8 @@ before:
     - go test ./...
 
 builds:
-  - main: .
-    binary: mutest
+  - main: ./cmd/offby
+    binary: offby
     env:
       - CGO_ENABLED=0
     goos:
@@ -20,7 +20,7 @@ builds:
       - amd64
       - arm64
     ldflags:
-      - -s -w -X github.com/fchimpan/mutest/cmd/mutest.version={{.Version}} -X github.com/fchimpan/mutest/cmd/mutest.commit={{.ShortCommit}} -X github.com/fchimpan/mutest/cmd/mutest.date={{.Date}}
+      - -s -w -X github.com/fchimpan/offby/internal/cli.version={{.Version}} -X github.com/fchimpan/offby/internal/cli.commit={{.ShortCommit}} -X github.com/fchimpan/offby/internal/cli.date={{.Date}}
 
 archives:
   - format: tar.gz
